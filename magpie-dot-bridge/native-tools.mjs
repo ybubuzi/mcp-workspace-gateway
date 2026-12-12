@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 const hash=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
+const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
 const taskPattern=/^[a-f0-9-]{36}$/i,callPattern=/^call_[a-f0-9]{32}$/;
 const toolPrefix='local_agent__';
 export function nativeTools(io=fs){
@@ -37,7 +38,7 @@ export function nativeTools(io=fs){
   }
   function create(dir,task,session,tools,context){
     const valid=validateContext(tools,context);if(!valid.length)throw Error('客户端未提供可调用工具');
-    io.writeFileSync(base(dir,task),JSON.stringify({session,tools:valid,toolNameMap:toolNameMap(valid),catalogDigest:hash(valid),context,calls:[],pending:null}),{flag:'wx',mode:0o600});return true;
+    io.writeFileSync(base(dir,task),JSON.stringify({session,tools:valid,toolNameMap:toolNameMap(valid),requestDigestVersion:2,catalogDigest:hash(valid),context,calls:[],pending:null}),{flag:'wx',mode:0o600});return true;
   }
   const exists=(dir,task)=>io.existsSync(base(dir,task));
   function readAdapter(s){return s.tools.find(t=>['read','Read'].includes(t.function.name)&&t.function.parameters?.properties?.file_path?.type==='string'&&(t.function.parameters.required??[]).every(k=>k==='file_path'))}
@@ -66,7 +67,7 @@ export function nativeTools(io=fs){
     const s=load(base(dir,task)),read=compatibility(s.tools,s.toolNameMap),visible=presentedTools(s);
     const priority=t=>t.function.name===read?.clientTool?0:['file_path','filePath','pattern','command','cmd','cwd'].some(k=>t.function.parameters?.properties?.[k])?1:2;
     return {
-      bridgeVersion:'0.6.0',executionMode:'client-tools',fileAuthorizationSource:'requesting-agent',toolNameNamespace:s.toolNameMap?toolPrefix:null,
+      bridgeVersion:'0.6.1',executionMode:'client-tools',fileAuthorizationSource:'requesting-agent',toolNameNamespace:s.toolNameMap?toolPrefix:null,
       toolTransport:{request:'call_local_tool',result:'get_local_tool_result',executionSite:'requesting-agent',notDotSandbox:true,requiresLoadedMcpDefinitions:true,aliasMapping:s.toolNameMap?'Dot-facing aliases are restored to original client names before tool_calls; never call same-name Dot sandbox tools':'legacy task names'},
       readCompatibility:read,...(!read?{readCompatibilityReason:'本轮客户端未提供可映射的 read/Read(file_path)。这不是网关项目未授权；其他工具仍以 localTools 为准，不得虚构工具或绕过客户端限制。'}:{}),
       clientToolNames:visible.map(t=>t.function.name),workspaceHint:s.context?.cwdHint??null,
@@ -78,10 +79,10 @@ export function nativeTools(io=fs){
   function request(dir,task,{requestId,name,args}){
     const file=base(dir,task),s=load(file),requestedName=name;
     if(s.toolNameMap){if(!Object.hasOwn(s.toolNameMap,name))throw Error('请使用当前目录中 local_agent__ 前缀的工具别名');name=s.toolNameMap[name]}
-    if(!s.tools.some(t=>t.function.name===name))throw Error('当前 Agent 未提供该工具');
     if(!args||typeof args!=='object'||Array.isArray(args)||JSON.stringify(args).length>48000)throw Error('工具参数必须是受限大小的 JSON 对象');
-    const digest=hash({name,args}),old=s.calls.find(x=>x.requestId===requestId);
+    const digest=hash(s.requestDigestVersion===2?canonical({name,args}):{name,args}),old=s.calls.find(x=>x.requestId===requestId);
     if(old){if(old.digest!==digest)throw Error('同一 requestId 不得替换操作');return readCall(dir,task,old.id)}
+    if(!s.tools.some(t=>t.function.name===name))throw Error('当前 Agent 未提供该工具');
     if(s.pending){const oldCall=load(callFile(dir,task,s.pending));if(oldCall.state!=='completed')throw Error('请先取得上一工具调用的结果，不要并发或重试写入');}
     if(s.calls.length>=32)throw Error('本轮最多32次本地工具调用');
     const id='call_'+randomUUID().replaceAll('-','');

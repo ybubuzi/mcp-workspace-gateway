@@ -16,7 +16,7 @@ export {rootOf};
 export const chatChannel={project:'_chat',revision:'f1e338a7-6da0-4197-a030-2f538cb51711',writable:false};
 function serverFor(cfg){
   cfg={...cfg,projects:[...cfg.projects,chatChannel]};
-  const server=new McpServer({name:'dot-bridge-device',version:'0.6.0'});
+  const server=new McpServer({name:'dot-bridge-device',version:'0.6.1'});
   const projects=new Map(cfg.projects.map(p=>[p.project,p]));
   const dir=join(cfg.home,'.local','tasks');
   attachLocal(server,cfg,projects,dir);
