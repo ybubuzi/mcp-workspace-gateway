@@ -1,0 +1,27 @@
+name: workspace-relay
+services:
+  gateway:
+    build: .
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports: ['127.0.0.1:18787:8787']
+    environment:
+      MCP_EVENT_HTTPS_PROXY: '${MCP_EVENT_HTTPS_PROXY:-}'
+    volumes:
+      - ./state:/app/.local
+      - ./private:/run/private:ro
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8787/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+    logging:
+      options:
+        max-size: 5m
+        max-file: '2'

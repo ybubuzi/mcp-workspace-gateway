@@ -1,0 +1,140 @@
+import { randomUUID, createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import https from 'node:https';
+import ip from 'ipaddr.js';
+import { Webhook } from 'standardwebhooks';
+import { z } from 'zod';
+import { hash } from './shared.js';
+import {probes,probeName,probeDefinition} from './probe.js';
+import {initPolicy,policy,until,indefinite} from './policy.js';
+
+// Only the event client can use the operator's proxy. Never inherit system proxy variables.
+const proxy=process.env.MCP_EVENT_HTTPS_PROXY;
+if(proxy && !/^http:\/\/(?:\d{1,3}\.){3}\d{1,3}:7890$/.test(proxy))throw Error('Invalid event proxy');
+const platformDomain=host=>['chatgpt.com','openai.com'].find(domain=>host===domain||host.endsWith('.'+domain));
+async function post(sub,body,eventId){
+  const trace={kind:body.type==='verification'?'verify':'deliver',phase:'validate',route:'direct'};
+  const start=Date.now();
+  try {
+    const response=await deliver(sub,body,eventId,trace);
+    trace.status=response.status;
+    return response;
+  } catch(err){
+    trace.error=/^[A-Z0-9_]{1,48}$/.test(err.code??'')?err.code:'failed';
+    throw err;
+  } finally {
+    console.info(new Date().toISOString(),'event',JSON.stringify({...trace,ms:Date.now()-start}));
+  }
+}
+async function deliver(sub, body, eventId,trace) {
+  const url = new URL(sub.url);
+  if (url.protocol !== 'https:' || url.port || url.username || url.password || url.hash || !/^[a-z0-9.-]+$/.test(url.hostname)) throw Error('destination');
+  const domain=platformDomain(url.hostname);
+  const viaProxy=!!(domain && proxy);
+  trace.domain=domain??'other';
+  trace.route=viaProxy?'mihomo':'direct';
+  trace.phase='dns';
+  const answers = await lookup(url.hostname, { all: true, family: 4 });
+  if (!answers.length || answers.some(a => ip.parse(a.address).range() !== 'unicast')) throw Error('destination');
+  const now = new Date();
+  const text = JSON.stringify(body);
+  const headers = { 'Content-Type': 'application/json', 'webhook-id': eventId,
+    'webhook-timestamp': String(Math.floor(now.getTime()/1000)), 'X-MCP-Subscription-Id': sub.id,
+    'webhook-signature': new Webhook(sub.secret).sign(eventId, now, text) };
+  return new Promise((resolve,reject) => {
+    // Direct requests pin the validated address. For official platform hosts only,
+    // Mihomo resolves the CONNECT hostname to preserve domain rules. TLS remains end-to-end.
+    // A fresh agent per delivery prevents tunnel reuse. Do not follow redirects.
+    const transport=viaProxy ? {agent:new https.Agent({keepAlive:false,proxyEnv:{HTTPS_PROXY:proxy}})} :
+      {agent:false,lookup: (_,opts,cb) => cb(null,answers[0].address,4)};
+    trace.phase=viaProxy?'proxy_connect':'connect';
+    const req = https.request(url, { method:'POST', ...transport, family:4, headers, signal:AbortSignal.timeout(8000) }, res => {
+      trace.phase='response';
+      let content = '';
+      res.on('data', part => { content += part; if (content.length > 8192) res.destroy(Error('size')); });
+      res.on('error',reject);
+      res.on('end', () => resolve({ status:res.statusCode, content }));
+    });
+    req.once('socket',socket=>{
+      socket.once('connect',()=>{trace.phase='tls';});
+      socket.once('secureConnect',()=>{trace.phase='await_response';});
+    });
+    req.on('error',reject);
+    req.end(text);
+  });
+}
+const name = 'work.ready';
+const definition = { name, description:'本人设备有新任务待领取。使用 claim_task 获取任务；按 taskId 路由文件请求，完成后 complete_task。', delivery:['webhook'],
+  inputSchema:{ type:'object', properties:{}, additionalProperties:false },
+  payloadSchema:{ type:'object', properties:{taskId:{type:'string'}}, required:['taskId'], additionalProperties:false } };
+const delivery = z.object({ mode:z.literal('webhook'), url:z.url().max(2048) });
+export function events(db, keyText) {
+  initPolicy(db);
+  const key = Buffer.from(hash(keyText),'hex');
+  db.exec(`CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY, owner TEXT, dest TEXT, expires INTEGER);
+    CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, sub TEXT, task TEXT, created INTEGER, due INTEGER, attempts INTEGER DEFAULT 0, UNIQUE(sub,task));`);
+  function seal(data,id) {
+    const iv = randomBytes(12), c = createCipheriv('aes-256-gcm',key,iv);
+    c.setAAD(Buffer.from(id));
+    return Buffer.concat([iv,c.update(JSON.stringify(data)),c.final(),c.getAuthTag()]).toString('base64');
+  }
+  function open(row) {
+    const b = Buffer.from(row.dest,'base64'), c = createDecipheriv('aes-256-gcm',key,b.subarray(0,12));
+    c.setAAD(Buffer.from(row.sub)); c.setAuthTag(b.subarray(-16));
+    return JSON.parse(Buffer.concat([c.update(b.subarray(12,-16)),c.final()]));
+  }
+  const probe=probes(db,{post,seal,open});
+  const remove = id => { db.prepare('DELETE FROM subscriptions WHERE id=?').run(id); db.prepare('DELETE FROM outbox WHERE sub=?').run(id); };
+  function enqueue(owner, task) {
+    const subs = db.prepare('SELECT id FROM subscriptions WHERE owner=? AND expires>?').all(owner,Date.now());
+    for (const s of subs) db.prepare('INSERT OR IGNORE INTO outbox(id,sub,task,created,due) VALUES(?,?,?,?,?)').run(randomUUID(),s.id,task,Date.now(),Date.now());
+    return subs.length;
+  }
+  function attach(server, user) {
+    server.registerCapabilities({events:{}});
+    function method(op, shape, fn) {
+      server.setRequestHandler(z.object({method:z.literal('events/'+op),params:shape}),fn);
+    }
+    method('list',z.object({}).optional(), async () => ({events:[definition,probeDefinition]}));
+    const common = z.object({name:z.enum([name,probeName]),arguments:z.strictObject({}).optional(),delivery});
+    const identity = params => hash(JSON.stringify([user.sub,params.delivery.url,params.name]));
+    method('unsubscribe', common, async ({params}) => { if(params.name===probeName)probe.unsubscribe(user.sub,identity(params));else remove(identity(params)); return {}; });
+    method('subscribe',common.extend({ ttlMs:z.number().int().positive().nullish(), delivery:delivery.extend({secret:z.string().regex(/^whsec_[A-Za-z0-9+/]{32,86}={0,2}$/)}) }),async ({params}) => {
+      const id = identity(params), sub = { id, url:params.delivery.url, secret:params.delivery.secret };
+      const n = Buffer.from(sub.secret.slice(6),'base64').length;
+      if (n < 24 || n > 64) throw Error('Invalid signing secret');
+      const run=params.name===probeName?probe.preflight(user.sub,id):null;
+      if (!run&&db.prepare('SELECT count(*) n FROM subscriptions WHERE owner=? AND id<>? AND expires>?').get(user.sub,id,Date.now()).n >= 4) throw Error('Subscription limit');
+      const challenge = randomUUID();
+      try {
+        const r = await post(sub,{ type:'verification',challenge },randomUUID());
+        if (r.status < 200 || r.status >= 300 || !timingSafeEqual(Buffer.from(challenge),Buffer.from(JSON.parse(r.content).challenge))) throw Error();
+      } catch { const e = Error('Callback verification failed'); e.code = -32015; e.data = { reason:'challenge_failed' }; throw e; }
+      const expires=Math.min(until(policy(db).events),params.ttlMs?Date.now()+params.ttlMs:indefinite);
+      if(run)probe.subscribe(user.sub,sub,expires,run);
+      else db.prepare('INSERT OR REPLACE INTO subscriptions VALUES(?,?,?,?)').run(id,user.sub,seal(sub,id),expires);
+      return {id,refreshBefore:new Date(expires).toISOString(),cursor:null,truncated:false};
+    });
+  }
+  let running = false;
+  setInterval(async () => {
+    if (running) return;
+    const row = db.prepare(`SELECT o.*,s.dest FROM outbox o JOIN subscriptions s ON o.sub=s.id JOIN jobs j ON j.id=o.task AND j.owner=s.owner
+      WHERE j.status='ready' AND j.expires>? AND s.expires>? AND o.due<=? ORDER BY due LIMIT 1`).get(Date.now(),Date.now(),Date.now());
+    if (!row) return;
+    running = true;
+    try {
+      const event = { eventId:row.id,name,timestamp:new Date(row.created).toISOString(),data:{taskId:row.task},cursor:null };
+      const r = await post(open(row),event,row.id);
+      if (r.status === 410) remove(row.sub);
+      else if (r.status === 413 || (r.status >= 200 && r.status < 300)) db.prepare('DELETE FROM outbox WHERE id=?').run(row.id);
+      else throw Error();
+    } catch {
+      if (row.attempts >= 5) db.prepare('DELETE FROM outbox WHERE id=?').run(row.id);
+      else db.prepare('UPDATE outbox SET attempts=attempts+1,due=? WHERE id=?').run(Date.now()+3000*2**row.attempts,row.id);
+      console.warn('事件未送达',row.id,row.attempts+1);
+    } finally { running=false; }
+  },1000).unref();
+  setInterval(() => db.exec(`DELETE FROM subscriptions WHERE expires<unixepoch()*1000; DELETE FROM outbox WHERE sub NOT IN (SELECT id FROM subscriptions) OR task NOT IN (SELECT id FROM jobs WHERE status='ready')`),60000).unref();
+  return { attach, enqueue,probe };
+}

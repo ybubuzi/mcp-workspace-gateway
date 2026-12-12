@@ -1,0 +1,7 @@
+**
+!package.json
+!package-lock.json
+!src/
+!src/*.js
+!src/workspace.html
+!src/admin.html

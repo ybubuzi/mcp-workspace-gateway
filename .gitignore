@@ -1,0 +1,13 @@
+/state/
+/private/
+node_modules/
+.local/
+.env*
+*.sqlite*
+*.log
+*.pem
+*.key
+
+# Abandoned client-specific experiments; not part of the portable bridge.
+/dsh-dot-session/
+/magpie-dot-bridge/session-token.mjs
