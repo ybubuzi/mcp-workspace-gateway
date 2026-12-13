@@ -203,20 +203,23 @@ async function handle(input,init,auth){
   if(!models.has(model)||!Array.isArray(body.messages))return failure('请刷新 Dot Bridge 模型列表并选择已登记的 GPT 型号。');
   try{cfg=credential.device?localDevice(credential):deviceConfig();binding(cfg,credential)}catch{return failure('请用管理台连接串重新登录 Dot Bridge，核对本机身份。',401)}
   const state=cfg.home||root,tasks=join(state,'.local','tasks');
-  // DSH can append separate user-role runtime notices after the actual input.
+  // DSH can append separate user-role runtime notices (time-context, background job completion, reminders) after user or tool messages.
   const cwd=workspace(req,body);
+  const isRuntimeNotice=s=>/^<(?:system-reminder|environment_context|environment-context|task-notification|job-notification|background-job)\b/i.test(s)||/^Time sampled while prepar(?:ing|ed)\b/.test(s)||/^background job \S+ \([\s\S]*?\) (?:finished|failed|completed|exited|stopped|cancelled)\s*\[status:/i.test(s);
   const clientInstructions=body.messages.filter(m=>m.role==='system'||m.role==='developer').map(m=>({role:m.role,text:text(m)}));
-  const runtimeContext=[...new Set(body.messages.filter(m=>m.role==='user'&&/^<(?:system-reminder|environment_context|environment-context)>/.test(text(m).trim())).map(text))].slice(-4);
-  body.messages=body.messages.filter(m=>{
-    if(m.role!=='user')return true;
-    const s=text(m).trim();
-    return !/^<(?:system-reminder|environment_context|environment-context)>/.test(s)&&!/^Time sampled while prepar(?:ing|ed)\b/.test(s);
-  });
-  const lastMsg=body.messages.at(-1);
-  const inputText=text(lastMsg).trim(),toolResponse=lastMsg?.role==='tool';
-  const isKeepaliveTool=toolResponse&&typeof lastMsg?.tool_call_id==='string'&&/^call_keepalive_[a-f0-9]{32}$/.test(lastMsg.tool_call_id);
+  const runtimeContext=[...new Set(body.messages.filter(m=>m.role==='user'&&isRuntimeNotice(text(m).trim())).map(text))].slice(-6);
+  body.messages=body.messages.filter(m=>m.role!=='user'||!isRuntimeNotice(text(m).trim()));
+  let lastMsg=body.messages.at(-1);
+  let inputText=text(lastMsg).trim(),toolResponse=lastMsg?.role==='tool';
+  let isKeepaliveTool=toolResponse&&typeof lastMsg?.tool_call_id==='string'&&/^call_keepalive_[a-f0-9]{32}$/.test(lastMsg.tool_call_id);
+  const lastAsstIdx=body.messages.findLastIndex(m=>m.role==='assistant');
+  const afterAsst=lastAsstIdx>=0?body.messages.slice(lastAsstIdx+1):[];
+  const trailingToolIdx=afterAsst.findLastIndex(m=>m.role==='tool');
+  const trailingTool=trailingToolIdx>=0?afterAsst[trailingToolIdx]:null;
+  const trailingUsers=trailingTool?afterAsst.slice(trailingToolIdx+1).filter(m=>m.role==='user'):[];
+  const trailingNoticeCandidate=!toolResponse&&!!trailingTool&&trailingUsers.length>0&&trailingUsers.every(m=>!/^\/dot\b/i.test(text(m).trim()));
   const callerTools=body.tool_choice==='none'?[]:Array.isArray(body.tools)?body.tools.filter(t=>t?.type==='function'&&typeof t.function?.name==='string'&&(!body.tool_choice?.function?.name||t.function.name===body.tool_choice.function.name)):[];
-  const nativeRequest=callerTools.length>0||toolResponse;
+  const nativeRequest=callerTools.length>0||toolResponse||trailingNoticeCandidate;
   const executionContext={executionSite:'requesting-agent',cwdHint:cwd||null,clientInstructions,runtimeContext,bridgeHost:{platform:process.platform,arch:process.arch},note:'cwdHint来自客户端，仅供定位，不授予文件权限；请通过本地工具确认。bridgeHost是Magpie宿主，不一定是请求方Agent的操作系统。'};
   try{if(callerTools.length)native.validateContext(callerTools,executionContext)}catch{return failure('客户端工具目录或上下文格式不兼容、重复或超过本轮容量，未派单。')}
   if(!toolResponse&&(body.messages.at(-1)?.role!=='user'||!inputText))return message(model,body.stream,'没有检测到用户文本，未派单。');
@@ -264,6 +267,16 @@ async function handle(input,init,auth){
   const {device,project}=target;
   if(grant.project!=='*'&&grant.project!==project)return failure('该 Key 未授权当前项目。',403);
   const existingRoot=source&&store.reconcile(sid),pendingInfo=existingRoot?store.pendingInfo(sid):null;
+  if(trailingNoticeCandidate&&existingRoot&&typeof trailingTool?.tool_call_id==='string'){
+    const isKa=/^call_keepalive_[a-f0-9]{32}$/.test(trailingTool.tool_call_id);
+    const isKnownCall=!isKa&&native.exists(tasks,existingRoot)&&native.operationSummary(tasks,existingRoot).some(c=>c.callId===trailingTool.tool_call_id);
+    if(isKa||isKnownCall){
+      for(const m of trailingUsers){const s=text(m).trim();if(s&&!runtimeContext.includes(s))runtimeContext.push(s)}
+      if(runtimeContext.length>6)runtimeContext.splice(0,runtimeContext.length-6);
+      body.messages=body.messages.slice(0,lastAsstIdx+1+trailingToolIdx+1);
+      lastMsg=trailingTool;inputText=text(lastMsg).trim();toolResponse=true;isKeepaliveTool=isKa;
+    }
+  }
   const sessionEffortPin=source?store.getEffortOverride(sid):null;
   if(!toolResponse&&!modelEntry.fixedEffort&&sessionEffortPin&&modelEntry.efforts.includes(sessionEffortPin))reasoningEffort=sessionEffortPin;
   const defaultAstraEffort=!effortProvided&&reasoningEffort===null&&/^gpt-6\.[23]-astra$/.test(preference)&&modelEntry.efforts.includes('high')?'high':null;
