@@ -78,8 +78,8 @@ async function open(root){
   return {binding,start,finish,reconcile,history,associate,confirmed,lastConfig,pendingInfo,lastDone,getEffortOverride,setEffortOverride,cancelPending};
 }
 export function identify(req,body,namespace){
-  const pairs=['x-dot-session-id','x-opencode-session','x-session-id','session-id','x-session-key','x-conversation-id'].map(k=>[k,req.headers.get(k)]);
-  pairs.push(['metadata.session_id',body.metadata?.session_id],['metadata.conversation_id',body.metadata?.conversation_id]);
+  const pairs=['x-opencode-session','x-session-id','x-session-affinity','session_id','session-id','x-session-key','x-conversation-id','x-client-request-id','x-dot-session-id'].map(k=>[k,req.headers.get(k)]);
+  pairs.push(['metadata.session_id',body.metadata?.session_id],['metadata.conversation_id',body.metadata?.conversation_id],['prompt_cache_key',body.prompt_cache_key]);
   const entry=pairs.find(([,v])=>typeof v==='string'&&v.trim()&&v.length<=512);
   const client=req.headers.get('x-dot-client')||req.headers.get('x-client-name')||req.headers.get('user-agent')||'unknown';
   return entry?{sid:hash([namespace,client,...entry]),source:entry[0]}:{sid:randomUUID(),source:null};

@@ -252,7 +252,8 @@ async function handle(input,init,auth){
     store=await sessionStore(state);
     const matched=cwd&&cfg.projects.some(p=>{const rel=relative(p.root,cwd);return rel!=='..'&&!isAbsolute(rel)&&!rel.startsWith('..'+sep)});
     const chat=cfg.dynamic&&!matched&&!explicit;
-    ({sid,source}=identify(req,body,[credential.url,grant.id,...(nativeRequest?['native-v1']:chat?['chat',cwd]:[])]));
+    const cwdKey=cwd?(process.platform==='win32'?cwd.toLowerCase():cwd):'';
+    ({sid,source}=identify(req,body,[credential.url,grant.id,...(nativeRequest?['native-v1',cwdKey]:chat?['chat',cwdKey]:[])]));
     const live=store.binding(sid);
     target=toolResponse&&live?{...live,source:'本地工具结果',chat:live.project===chatChannel.project}:chat?{device:cfg.device,project:chatChannel.project,dir:cwd,source:cwd?'当前工作区':'纯对话',chat:true}:route(cfg,req,cwd?{...body,cwd}:body,live);
     if(chat)cfg={...cfg,projects:[chatChannel]};
@@ -374,9 +375,11 @@ async function handle(input,init,auth){
       if(task.resume){taskId=task.resume;}else{
       const pending=store.reconcile(sid);
       if(pending){
-        const info=store.pendingInfo(sid);
-        const samePrompt=!!info&&info.question===task.question.slice(0,3000)&&info.model===model&&(info.effort??null)===(effectiveEffort??null);
-        if(task.follow||samePrompt){taskId=pending;}
+        const info=store.pendingInfo(sid),bound=store.binding(sid);
+        const midTool=native.exists(tasks,pending)&&native.outstanding(tasks,pending);
+        const sameDir=!bound||bound.dir===target.dir;
+        const samePrompt=sameDir&&!midTool&&!!info&&info.question===task.question.slice(0,3000)&&info.model===model&&(info.effort??null)===(effectiveEffort??null);
+        if((task.follow&&sameDir)||samePrompt){taskId=pending;}
         else{emit('同一会话上次任务仍在执行：'+pending+'。发送 /dot wait 可重新接续等待原任务结果，或发送 /dot reset 解除卡住的任务。');return}
       }
       if(!taskId){
@@ -456,6 +459,8 @@ async function handle(input,init,auth){
     }catch(e){
       if(e.message?.startsWith('execution:'))emit(e.message.slice(10)+(taskId?' 原任务账本保留，未重新派单。':''));
       else if(taskId&&/^提交失败 4/.test(e.message)){store.finish(taskId,'rejected');emit('网关拒绝派单，请检查设备、只读项目及 Key 有效期。')}
+      else if(e.message==='binding_conflict')emit('本机检测到会话目录与历史记录冲突，未派单。请新建会话或核对当前工作目录。');
+      else if(e.message==='still_running')emit('同一会话仍有任务在执行，未重复派单；发送 /dot wait 续接或 /dot reset 清理。');
       else if(!signal.aborted)emit(taskId?'\n任务状态待核实：'+taskId+'。请勿重复派单。':'会话冲突或本机记录异常，未派单。');
     }finally{clearInterval(ping);if(displays.get(sid)===stop)displays.delete(sid);queue.done()}
   }
