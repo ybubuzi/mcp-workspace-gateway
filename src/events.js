@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { hash } from './shared.js';
 import {probes,probeName,probeDefinition} from './probe.js';
 import {initPolicy,policy,until,indefinite} from './policy.js';
+import {initUpstreams,selected,profileOf,profileValid,profileUserValid} from './upstreams.js';
 
 // Only the event client can use the operator's proxy. Never inherit system proxy variables.
 const proxy=process.env.MCP_EVENT_HTTPS_PROXY;
@@ -68,7 +69,7 @@ const definition = { name, description:'本人设备有新任务待领取。使�
   inputSchema:{ type:'object', properties:{}, additionalProperties:false },
   payloadSchema:{ type:'object', properties:{taskId:{type:'string'}}, required:['taskId'], additionalProperties:false } };
 const delivery = z.object({ mode:z.literal('webhook'), url:z.url().max(2048) });
-export function events(db, keyText) {
+export function events(db, keyText,{dotRouting=false,post:send=post}={}) {
   initPolicy(db);
   const key = Buffer.from(hash(keyText),'hex');
   db.exec(`CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY, owner TEXT, dest TEXT, expires INTEGER);
@@ -83,10 +84,14 @@ export function events(db, keyText) {
     c.setAAD(Buffer.from(row.sub)); c.setAuthTag(b.subarray(-16));
     return JSON.parse(Buffer.concat([c.update(b.subarray(12,-16)),c.final()]));
   }
-  const probe=probes(db,{post,seal,open});
-  const remove = id => { db.prepare('DELETE FROM subscriptions WHERE id=?').run(id); db.prepare('DELETE FROM outbox WHERE sub=?').run(id); };
+  if(dotRouting)initUpstreams(db);
+  let validating=0;
+  const probe=probes(db,{post:send,seal,open});
+  const remove = id => { db.prepare('DELETE FROM subscriptions WHERE id=?').run(id); db.prepare('DELETE FROM outbox WHERE sub=?').run(id);if(dotRouting)db.prepare('DELETE FROM dot_routes WHERE sub=?').run(id); };
   function enqueue(owner, task) {
-    const subs = db.prepare('SELECT id FROM subscriptions WHERE owner=? AND expires>?').all(owner,Date.now());
+    const current=dotRouting?selected(db):null;
+    if(dotRouting&&!profileValid(db,current))return 0;
+    const subs = dotRouting?db.prepare('SELECT s.id FROM subscriptions s JOIN dot_routes r ON r.sub=s.id WHERE s.owner=? AND s.expires>? AND r.profile=?').all(owner,Date.now(),current):db.prepare('SELECT id FROM subscriptions WHERE owner=? AND expires>?').all(owner,Date.now());
     for (const s of subs) db.prepare('INSERT OR IGNORE INTO outbox(id,sub,task,created,due) VALUES(?,?,?,?,?)').run(randomUUID(),s.id,task,Date.now(),Date.now());
     return subs.length;
   }
@@ -97,35 +102,53 @@ export function events(db, keyText) {
     }
     method('list',z.object({}).optional(), async () => ({events:[definition,probeDefinition]}));
     const common = z.object({name:z.enum([name,probeName]),arguments:z.strictObject({}).optional(),delivery});
-    const identity = params => hash(JSON.stringify([user.sub,params.delivery.url,params.name]));
+    const identity = params => hash(JSON.stringify([user.sub,params.delivery.url,params.name,...(dotRouting&&params.name===name&&profileOf(user)!=='legacy'?[profileOf(user),user.profileVersion??1]:[])]));
     method('unsubscribe', common, async ({params}) => { if(params.name===probeName)probe.unsubscribe(user.sub,identity(params));else remove(identity(params)); return {}; });
     method('subscribe',common.extend({ ttlMs:z.number().int().positive().nullish(), delivery:delivery.extend({secret:z.string().regex(/^whsec_[A-Za-z0-9+/]{32,86}={0,2}$/)}) }),async ({params}) => {
       const id = identity(params), sub = { id, url:params.delivery.url, secret:params.delivery.secret };
       const n = Buffer.from(sub.secret.slice(6),'base64').length;
       if (n < 24 || n > 64) throw Error('Invalid signing secret');
       const run=params.name===probeName?probe.preflight(user.sub,id):null;
-      if (!run&&db.prepare('SELECT count(*) n FROM subscriptions WHERE owner=? AND id<>? AND expires>?').get(user.sub,id,Date.now()).n >= 4) throw Error('Subscription limit');
-      const challenge = randomUUID();
-      try {
-        const r = await post(sub,{ type:'verification',challenge },randomUUID());
-        if (r.status < 200 || r.status >= 300 || !timingSafeEqual(Buffer.from(challenge),Buffer.from(JSON.parse(r.content).challenge))) throw Error();
-      } catch { const e = Error('Callback verification failed'); e.code = -32015; e.data = { reason:'challenge_failed' }; throw e; }
-      const expires=Math.min(until(policy(db).events),params.ttlMs?Date.now()+params.ttlMs:indefinite);
-      if(run)probe.subscribe(user.sub,sub,expires,run);
-      else db.prepare('INSERT OR REPLACE INTO subscriptions VALUES(?,?,?,?)').run(id,user.sub,seal(sub,id),expires);
-      return {id,refreshBefore:new Date(expires).toISOString(),cursor:null,truncated:false};
+      const check=()=>{
+        if(run)return;
+        if(dotRouting&&!profileUserValid(db,user))throw Error('Dot入口已撤销，请重新授权。');
+        if(db.prepare('SELECT count(*) n FROM subscriptions WHERE owner=? AND id<>? AND expires>?').get(user.sub,id,Date.now()).n >= (dotRouting?32:4))throw Error('Subscription limit');
+        if(dotRouting){const count=db.prepare('SELECT count(*) n FROM subscriptions s JOIN dot_routes r ON r.sub=s.id WHERE s.owner=? AND s.id<>? AND s.expires>? AND r.profile=?').get(user.sub,id,Date.now(),profileOf(user)).n;if(count>=(profileOf(user)==='legacy'?4:1))throw Error('此Dot入口已有监听，请先取消旧的work.ready订阅。');}
+      };
+      check();if(dotRouting&&!run)validating++;
+      try{
+        const challenge = randomUUID();
+        try {
+          const r = await send(sub,{ type:'verification',challenge },randomUUID());
+          if (r.status < 200 || r.status >= 300 || !timingSafeEqual(Buffer.from(challenge),Buffer.from(JSON.parse(r.content).challenge))) throw Error();
+        } catch { const e = Error('Callback verification failed'); e.code = -32015; e.data = { reason:'challenge_failed' }; throw e; }
+        const expires=Math.min(until(policy(db).events),params.ttlMs?Date.now()+params.ttlMs:indefinite);
+        if(run)probe.subscribe(user.sub,sub,expires,run);
+        else{
+          db.exec('BEGIN IMMEDIATE');try{
+            check();
+            db.prepare('INSERT OR REPLACE INTO subscriptions VALUES(?,?,?,?)').run(id,user.sub,seal(sub,id),expires);
+            if(dotRouting)db.prepare('INSERT OR REPLACE INTO dot_routes VALUES(?,?)').run(id,profileOf(user));
+            db.exec('COMMIT');
+          }catch(e){db.exec('ROLLBACK');throw e}
+        }
+        return {id,refreshBefore:new Date(expires).toISOString(),cursor:null,truncated:false};
+      }finally{if(dotRouting&&!run)validating--;}
     });
   }
   let running = false;
   setInterval(async () => {
     if (running) return;
+    const current=dotRouting?selected(db):null;
+    if(dotRouting&&!profileValid(db,current))return;
     const row = db.prepare(`SELECT o.*,s.dest FROM outbox o JOIN subscriptions s ON o.sub=s.id JOIN jobs j ON j.id=o.task AND j.owner=s.owner
-      WHERE j.status='ready' AND j.expires>? AND s.expires>? AND o.due<=? ORDER BY due LIMIT 1`).get(Date.now(),Date.now(),Date.now());
+      WHERE j.status='ready' AND j.expires>? AND s.expires>? AND o.due<=? ${dotRouting?'AND EXISTS(SELECT 1 FROM dot_routes r WHERE r.sub=s.id AND r.profile=?)':''} ORDER BY due LIMIT 1`).get(Date.now(),Date.now(),Date.now(),...(dotRouting?[current]:[]));
     if (!row) return;
     running = true;
     try {
       const event = { eventId:row.id,name,timestamp:new Date(row.created).toISOString(),data:{taskId:row.task},cursor:null };
-      const r = await post(open(row),event,row.id);
+      const r = await send(open(row),event,row.id);
+      if(dotRouting&&r.status>=200&&r.status<300)db.prepare('UPDATE dot_times SET delivered=? WHERE task=?').run(Date.now(),row.task);
       if (r.status === 410) remove(row.sub);
       else if (r.status === 413 || (r.status >= 200 && r.status < 300)) db.prepare('DELETE FROM outbox WHERE id=?').run(row.id);
       else throw Error();
@@ -136,5 +159,5 @@ export function events(db, keyText) {
     } finally { running=false; }
   },1000).unref();
   setInterval(() => db.exec(`DELETE FROM subscriptions WHERE expires<unixepoch()*1000; DELETE FROM outbox WHERE sub NOT IN (SELECT id FROM subscriptions) OR task NOT IN (SELECT id FROM jobs WHERE status='ready')`),60000).unref();
-  return { attach, enqueue,probe };
+  return { attach, enqueue,probe,busy:()=>running||validating>0 };
 }

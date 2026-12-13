@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { JSONRPCMessageSchema } from '@modelcontextprotocol/sdk/types.js';
+import manifest from '../package.json' with {type:'json'};
+export const gatewayVersion=manifest.version;
 
 export const id = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 export const projectId = z.string().regex(/^[\p{L}\p{N}_-]{1,64}$/u);

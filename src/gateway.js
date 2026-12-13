@@ -9,12 +9,13 @@ import { z } from 'zod';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { WorkspaceServer, diagnostics, dashboard } from './console.js';
 import { handleMcp, minimalServer } from './protocol.js';
-import { config, id, projectId, secret, hash, operations, transport, result } from './shared.js';
+import { config, id, projectId, secret, hash, operations, transport, result,gatewayVersion } from './shared.js';
 
 import { relay } from './relay.js';
 import { pluginKeys } from './plugin-keys.js';
 import {policy,until} from './policy.js';
 import { ownerLogin } from './owner.js';
+import {activeDot,profileOf,noteConnection} from './upstreams.js';
 const https = z.url().refine(s => s.startsWith('https://'));
 const cfg = config('gateway', z.strictObject({
   port: z.number().int().min(1).max(65535).default(8787),
@@ -73,6 +74,7 @@ async function authorize(req, res, next) {
       req.user = { sub: auth.subject, write: true };
     } else if (login) {
       req.user = login(token,minimal?auth.resource+'-minimal':auth.resource);
+      noteConnection(db,req.user);
     } else {
       const { payload } = await jwtVerify(token, jwks, { issuer: auth.issuer, audience: auth.resource, algorithms: ['RS256','ES256'], requiredClaims: ['exp','sub'] });
       const scopes = new Set(String(payload.scope || '').split(' '));
@@ -109,7 +111,7 @@ http.on('upgrade', (req, socket, head) => {
     }, 20000);
     client.connect(transport(ws), { timeout: 10000 }).then(async () => {
       const r = await client.callTool({ name: 'catalog', arguments: {} }, undefined, { timeout: 5000 });
-      link.projects = z.array(z.object({ project: projectId, revision: z.string().uuid(), writable: z.boolean() })).max(100).parse(JSON.parse(r.content[0].text));
+      link.projects = z.array(z.object({ project: projectId, revision: z.string().uuid(), writable: z.boolean(),executionProtocol:z.literal(1).optional() })).max(100).parse(JSON.parse(r.content[0].text));
       if (ws.readyState !== 1) return;
       if(dynamic&&(!pluginAccess.enabled(name,dynamic.keyId)||link.projects.some(p=>p.writable)))return ws.terminate();
       online.get(name)?.ws.terminate();
@@ -128,25 +130,33 @@ const drop = db.prepare('DELETE FROM bindings WHERE key=?');
 setInterval(() => db.prepare('DELETE FROM bindings WHERE expires<=?').run(Date.now()), 3600000).unref();
 const login = auth.mode==='owner' ? ownerLogin(app,db,auth) : null;
 const busy = new Set();
-const sessionKey=(user,session)=>hash(JSON.stringify([auth.issuer ?? 'local', auth.resource, user.sub, session]));
-let inflight=0;
+const sessionKey=(user,session)=>hash(JSON.stringify([auth.issuer ?? 'local',auth.resource,user.sub,session,...(login&&profileOf(user)!=='legacy'?['dot-profile',profileOf(user),user.profileVersion??1]:[])]));
+let inflight=0,controlInflight=0;const taskInflight=new Map();
 async function call(link,name,args,{timeout=15000}={}) {
-  if (inflight>=8 || link.active>=2) throw Error('设备忙，请稍后再试');
+  const control=name==='task_exchange'&&args.action==='execution_control';
+  if(control?(controlInflight>=1||link.controlActive):(inflight-controlInflight>=8||link.active-(link.controlActive?1:0)>=2))throw Error('设备忙，请稍后再试');
+  if(control){link.controlActive=true;controlInflight++;}
   inflight++; link.active=(link.active??0)+1;
+  const taskId=args.taskId??args.binding;if(typeof taskId==='string')taskInflight.set(taskId,(taskInflight.get(taskId)??0)+1);
   try {
     const r=await link.client.callTool({name,arguments:args},undefined,{timeout:Math.min(timeout,45000)});
-    if (r.isError) throw Error();
+    if (r.isError) {
+      const msg=r.content?.[0]?.text;
+      if(typeof msg==='string'&&(msg.startsWith('EXEC_RECEIPT_REQUIRED:')||msg.startsWith('TOOL_ARGS_TOO_LARGE:')))throw Error(msg);
+      throw Error();
+    }
     return JSON.parse(r.content[0].text);
-  } catch { throw Error('设备拒绝或未响应，请核实结果，不要自动重试写入'); }
-  finally { inflight--; link.active--; }
+  } catch (e) { throw Error(e?.message?.startsWith('EXEC_RECEIPT_REQUIRED:')||e?.message?.startsWith('TOOL_ARGS_TOO_LARGE:')?e.message:'设备拒绝或未响应，请核实结果，不要自动重试写入'); }
+  finally { inflight--; link.active--;if(control){link.controlActive=false;controlInflight--;}if(typeof taskId==='string'){const n=(taskInflight.get(taskId)??1)-1;if(n)taskInflight.set(taskId,n);else taskInflight.delete(taskId)} }
 }
 const pluginAccess=login&&cfg.eventKey?pluginKeys(db,cfg,online,app):null;
-const jobs=cfg.eventKey ? relay({db,app,cfg:{...cfg,sessionKey},online,matches,call,pluginAccess}) : null;
-const env={db,cfg,online,jobs,pluginAccess};
+const jobs=cfg.eventKey ? relay({db,app,cfg:{...cfg,sessionKey},online,matches,call,pluginAccess,executionSafety:{taskBusy:id=>(taskInflight.get(id)??0)>0,globalBusy:()=>inflight>0||busy.size>0}}) : null;
+const env={db,cfg,online,jobs,pluginAccess,routingBusy:()=>inflight>0||busy.size>0};
 function tools(user) {
   const server = new WorkspaceServer();
   const devices = [...cfg.devices,...(pluginAccess?.devices()??[])].filter(d => d.owner === user.sub);
   const allowed = device => {
+    if(login&&!activeDot(db,user))return;
     const d=devices.find(d=>d.device===device),link=online.get(device);
     if(!d||!link||d.keyId!==link.keyId||d.keyId&&!pluginAccess.enabled(device,d.keyId))return;
     return link;
@@ -161,11 +171,12 @@ function tools(user) {
       annotations: { readOnlyHint, destructiveHint: name === 'apply_patch', openWorldHint: false },
       _meta: { securitySchemes: [{ type: 'oauth2', scopes }] }
     }, async (args, extra) => {
+      if(login&&!activeDot(db,user))throw Error('此Dot不是当前执行入口，请由管理员切换。');
       if (write && !user.write) throw Error('需要 workspace:write 权限');
       if (name === 'list_workspaces') return result(fn());
       const session = extra._meta?.['openai/session'];
       if (typeof session !== 'string' || !session.trim() || session.length > 512) throw Error('缺少 openai/session，拒绝使用隐式项目。');
-      const key = hash(JSON.stringify([auth.issuer ?? 'local', auth.resource, user.sub, session]));
+      const key = sessionKey(user,session);
       if (busy.has(key)) throw Error('本对话有操作正在执行，请稍后重试。');
       busy.add(key);
       try {
@@ -209,6 +220,7 @@ function tools(user) {
     return { device, project, data: JSON.parse(r.content[0].text) };
   });
   diagnostics(server,env,user,extra=>{
+    if(login&&!activeDot(db,user))return null;
     const session=extra._meta?.['openai/session'];
     if(typeof session!=='string'||!session.trim()||session.length>512)return null;
     const b=JSON.parse(get.get(sessionKey(user,session),Date.now())?.data??'null');
@@ -217,8 +229,8 @@ function tools(user) {
   return server;
 }
 if(login) dashboard(app,env,tools({sub:auth.subject,write:true}).catalog);
-app.get('/health', (_, res) => res.json({ ok: true }));
-app.post('/mcp', authorize, express.json({ limit: '256kb' }), async (req, res) => {
+app.get('/health', (_, res) => res.json({ok:true,version:gatewayVersion,features:{executionControl:jobs?1:0}}));
+app.post('/mcp', authorize, express.json({ limit: '1mb' }), async (req, res) => {
   return handleMcp(req,res,tools(req.user));
 });
 app.all('/mcp', (_, res) => res.set('Allow','POST').sendStatus(405));

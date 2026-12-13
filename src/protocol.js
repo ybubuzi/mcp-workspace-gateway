@@ -3,9 +3,10 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 
 import { record,toolName } from './console.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import {gatewayVersion} from './shared.js';
 const modern='2026-07-28';
 export function minimalServer(){
-  const server=new McpServer({name:'workspace-minimal',version:'0.3.1'});
+  const server=new McpServer({name:'workspace-minimal',version:gatewayVersion});
   server.registerTool('gateway_status',{
     description:'Check whether the diagnostic gateway is reachable. Returns no workspace data.',
     inputSchema:{},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false,idempotentHint:true}
@@ -103,7 +104,7 @@ export async function handleMcp(req,res,server) {
   };
   if(method==='server/discover') {
     const caps=server.server.getCapabilities();
-    return send({jsonrpc:'2.0',id:body.id,result:{supportedVersions:[modern],capabilities:{tools:{},...(caps.resources?{resources:{}}:{}),...(caps.events?{events:{}}:{})},_meta:{'io.modelcontextprotocol/serverInfo':{name:minimal?'workspace-minimal':'workspace-gateway',version:'0.3.1'}}}});
+    return send({jsonrpc:'2.0',id:body.id,result:{supportedVersions:[modern],capabilities:{tools:{},...(caps.resources?{resources:{}}:{}),...(caps.events?{events:{}}:{})},_meta:{'io.modelcontextprotocol/serverInfo':{name:minimal?'workspace-minimal':'workspace-gateway',version:gatewayVersion}}}});
   }
   const channel={async start(){},async close(){this.onclose?.();},send};
   await server.connect(channel);

@@ -67,24 +67,23 @@ export function nativeTools(io=fs){
     const s=load(base(dir,task)),read=compatibility(s.tools,s.toolNameMap),visible=presentedTools(s);
     const priority=t=>t.function.name===read?.clientTool?0:['file_path','filePath','pattern','command','cmd','cwd'].some(k=>t.function.parameters?.properties?.[k])?1:2;
     return {
-      bridgeVersion:'0.6.1',executionMode:'client-tools',fileAuthorizationSource:'requesting-agent',toolNameNamespace:s.toolNameMap?toolPrefix:null,
+      bridgeVersion:'0.6.2',executionMode:'client-tools',fileAuthorizationSource:'requesting-agent',toolNameNamespace:s.toolNameMap?toolPrefix:null,
       toolTransport:{request:'call_local_tool',result:'get_local_tool_result',executionSite:'requesting-agent',notDotSandbox:true,requiresLoadedMcpDefinitions:true,aliasMapping:s.toolNameMap?'Dot-facing aliases are restored to original client names before tool_calls; never call same-name Dot sandbox tools':'legacy task names'},
       readCompatibility:read,...(!read?{readCompatibilityReason:'本轮客户端未提供可映射的 read/Read(file_path)。这不是网关项目未授权；其他工具仍以 localTools 为准，不得虚构工具或绕过客户端限制。'}:{}),
-      clientToolNames:visible.map(t=>t.function.name),workspaceHint:s.context?.cwdHint??null,
-      delegationInstruction:'工具目录属于请求方本地 Agent，不是 Dot 云端内置工具。不要仅把用户问题转给子代理而丢弃本摘要、兼容入口、参数和客户端约束。未领取任务可由实际执行线程领取；一旦已领取，后续工具调用与交付必须由同一领取线程执行，不得换线程冒用 taskId。',
-      instruction:(s.toolNameMap?'clientToolNames/localTools 中的 local_agent__ 名称是本地工具别名，不是 Dot 云端工具。通过 call_local_tool 传入目录中原样别名，Magpie 生成客户端 tool_calls 时还原原名；客户端约束里提到的原工具名也应按这个本地目录理解。不要直接调用云端同名工具。':'')+'本地操作通过 call_local_tool 使用下列真实工具；若当前 Dot 尚未加载此新工具，readCompatibility 指定的已有 read_file 可直接委派只读文件读取。不可用 Dot 云端 exec 替代。权限和审批由客户端决定，未列出的插件不可调用；同一次操作重试复用原 requestId。',
+      clientToolNames:visible.map(t=>t.function.name),workspaceHint:s.context?.cwdHint??null,operationLedger:operationSummary(dir,task),
+      delegationInstruction:'工具目录属于请求方本地 Agent，不是 Dot 云端工具。领取前读取 get_pending_tasks 的 execution（新版协议）或 executionConfig（兼容偏好），由最终执行线程首次 claim_task；领取后不得换线程冒用旧taskId。平台当前未提供子代理启动后修改模型/强度的接口；新协议切换须按 pendingSwitch 的版本与nonce，取得所有旧callId真实回执，显式提交检查点交接，再由目标配置的新执行器首次领取successorTaskId。operationLedger是同一逻辑请求的稳定账本，换模型不清空requestId/callId，不重做已成功或状态未知操作。平台不支持、创建参数未被原生接口接受、工具上下文不能继承时明确失败，不静默换模型或用提示词冒充强度生效。必须传递原任务、工具摘要及客户端约束；不要要求刷新MCP工具目录。',
+      instruction:(s.toolNameMap?'clientToolNames/localTools 中的 local_agent__ 名称是本地工具别名，不是 Dot 云端工具。通过 call_local_tool 传入目录中原样别名，Magpie 生成客户端 tool_calls 时还原原名；客户端约束里提到的原工具名也应按这个本地目录理解。不要直接调用云端同名工具。':'')+'本地操作通过 call_local_tool 使用下列真实工具；若当前 Dot 尚未加载此新工具，readCompatibility 指定的已有 read_file 可直接委派只读文件读取。不可用 Dot 云端 exec 替代。权限和审批由客户端决定，未列出的插件不可调用；同一次操作重试复用原 requestId。对于新建或大改超过 150 行的源码/网页文件，禁止在云端憋完后一次性整文件写入；必须先用 write 写入带模块锚点的基础骨架，再按功能模块分段多次调用 edit 渐进填充，并配合 report_progress 汇报阶段进度。',
       localTools:visible.sort((a,b)=>priority(a)-priority(b)),executionContext:s.context
     };
   }
   function request(dir,task,{requestId,name,args}){
     const file=base(dir,task),s=load(file),requestedName=name;
     if(s.toolNameMap){if(!Object.hasOwn(s.toolNameMap,name))throw Error('请使用当前目录中 local_agent__ 前缀的工具别名');name=s.toolNameMap[name]}
-    if(!args||typeof args!=='object'||Array.isArray(args)||JSON.stringify(args).length>48000)throw Error('工具参数必须是受限大小的 JSON 对象');
+    if(!args||typeof args!=='object'||Array.isArray(args)||JSON.stringify(args).length>524288)throw Error('TOOL_ARGS_TOO_LARGE: 单次工具参数超过 512KB 上限，请分块写入或拆分文件');
     const digest=hash(s.requestDigestVersion===2?canonical({name,args}):{name,args}),old=s.calls.find(x=>x.requestId===requestId);
     if(old){if(old.digest!==digest)throw Error('同一 requestId 不得替换操作');return readCall(dir,task,old.id)}
     if(!s.tools.some(t=>t.function.name===name))throw Error('当前 Agent 未提供该工具');
     if(s.pending){const oldCall=load(callFile(dir,task,s.pending));if(oldCall.state!=='completed')throw Error('请先取得上一工具调用的结果，不要并发或重试写入');}
-    if(s.calls.length>=32)throw Error('本轮最多32次本地工具调用');
     const id='call_'+randomUUID().replaceAll('-','');
     save(callFile(dir,task,id),{id,task,name,remoteName:requestedName,args,requestId,catalogDigest:s.catalogDigest,state:'queued',created:Date.now()});
     s.calls.push({id,requestId,digest});s.pending=id;save(file,s);return {callId:id,state:'queued'};
@@ -110,13 +109,14 @@ export function nativeTools(io=fs){
       const raw=typeof m.content==='string'?m.content:JSON.stringify(m.content);
       if(typeof raw!=='string')throw Error('工具结果格式无效');
       const digest=hash(raw);
-      if(c.state==='completed'){if(c.resultDigest!==digest)throw Error('同一工具调用收到不同结果');continue}
-      if(c.state!=='issued')throw Error('尚未交给 Agent 的调用不能接收结果');
-      if(tools){const nextContext=context?{...s.context,...context}:s.context;s.tools=validateContext(tools,nextContext);if(s.toolNameMap)s.toolNameMap=toolNameMap(s.tools,s.toolNameMap);s.catalogDigest=hash(s.tools);s.context=nextContext;save(base(dir,task),s)}
+      if(c.state==='completed'&&c.resultDigest!==digest)throw Error('同一工具调用收到不同结果');
+      if(c.state!=='issued'&&c.state!=='completed')throw Error('尚未交给 Agent 的调用不能接收结果');
+      if(tools){const nextContext=context?{...s.context,...context}:s.context,nextTools=validateContext(tools,nextContext),nextDigest=hash(nextTools);if(nextDigest!==s.catalogDigest||hash(nextContext)!==hash(s.context)){s.tools=nextTools;if(s.toolNameMap)s.toolNameMap=toolNameMap(s.tools,s.toolNameMap);s.catalogDigest=nextDigest;s.context=nextContext;save(base(dir,task),s)}}
+      if(c.state==='completed')continue;
       c.state='completed';c.completed=Date.now();c.resultDigest=digest;
       c.fullText=raw.slice(0,262144);c.fullTruncated=raw.length>262144;
       const bytes=Buffer.from(raw,'utf8');
-      c.result=bytes.length>48000?{truncated:true,originalBytes:bytes.length,text:bytes.subarray(0,48000).toString('utf8')}:{text:raw};save(file,c);
+      c.result=bytes.length>131072?{truncated:true,originalBytes:bytes.length,text:bytes.subarray(0,131072).toString('utf8')}:{text:raw};save(file,c);
     }
     return known;
   }
@@ -125,6 +125,7 @@ export function nativeTools(io=fs){
     const c=load(callFile(dir,task,id));if(c.state!=='completed')throw Error('结果尚未返回');
     return {text:c.fullText??c.result?.text??JSON.stringify(c.result),truncated:c.fullTruncated??!!c.result?.truncated};
   }
+  function operationSummary(dir,task){const s=load(base(dir,task));return s.calls.map(x=>{const c=load(callFile(dir,task,x.id));return {callId:x.id,requestId:x.requestId,toolName:c.remoteName??c.name,state:c.state,created:c.created,completed:c.completed}})}
   function outstanding(dir,task){const s=load(base(dir,task));return !!s.pending&&load(callFile(dir,task,s.pending)).state!=='completed'}
-  return {create,exists,catalog,request,readCall,take,accept,outstanding,validate,validateContext,compatReadRequest,capturedText,compatReadText,compatibility,toolNameMap};
+  return {create,exists,catalog,request,readCall,take,accept,outstanding,validate,validateContext,compatReadRequest,capturedText,compatReadText,compatibility,toolNameMap,operationSummary};
 }

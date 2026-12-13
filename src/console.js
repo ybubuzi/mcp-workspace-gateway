@@ -5,7 +5,8 @@ import {policy,policyAdmin,until,indefinite} from './policy.js';
 const derive=promisify(scrypt);
 import { readFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { hash } from './shared.js';
+import { hash,gatewayVersion } from './shared.js';
+import {dotAdmin,activeDot,profileOf,selected} from './upstreams.js';
 
 const html=readFileSync(new URL('./workspace.html',import.meta.url),'utf8');
 const embedded=html.replace('data-mode="admin"','data-mode="widget"').replace(/<!--private-->[\s\S]*?<!--end-->/,'').replace(/\/\*private\*\/[\s\S]*?\/\*end\*\//,'');
@@ -21,7 +22,7 @@ export function toolName(name){return typeof name==='string'&&Object.hasOwn(titl
 
 export class WorkspaceServer extends McpServer {
   catalog=[];
-  constructor(){super({name:'workspace-gateway',version:'0.3.0'});}
+  constructor(){super({name:'workspace-gateway',version:gatewayVersion});}
   registerTool(name,config,handler){
     const readOnly=!!config.annotations?.readOnlyHint;
     const scopes=['workspace:read'];
@@ -37,16 +38,17 @@ export class WorkspaceServer extends McpServer {
   }
 }
 export function overview({db,cfg,online,jobs,pluginAccess},user,tools,admin=false){
-  const devices=[...cfg.devices,...(pluginAccess?.devices()??[])].filter(d=>d.owner===user.sub).map(d=>{
+  const routed=cfg.auth.mode==='owner',canView=admin||!routed||activeDot(db,user);
+  const devices=(canView?[...cfg.devices,...(pluginAccess?.devices()??[])]:[]).filter(d=>d.owner===user.sub).map(d=>{
     const link=online.get(d.device);
     return {...(admin&&d.keyId?{dynamic:true,name:d.name,platform:d.platform,version:d.version,keyLabel:d.keyLabel,disabled:!!d.disabled,blocked:!!d.keyDisabled||!!d.revoked||d.expires<=Date.now()}:{}),device:d.device,online:!!link,projects:(link?.projects??[]).map(p=>({project:p.project,writable:user.write&&p.writable}))};
   });
-  const subscriptions=jobs?db.prepare('SELECT expires FROM subscriptions WHERE owner=? AND expires>? ORDER BY expires').all(user.sub,Date.now()).map(s=>({name:'work.ready',expires:s.expires})):[];
+  const subscriptions=jobs?(routed?db.prepare("SELECT s.id,s.expires,coalesce(r.profile,'legacy') profile FROM subscriptions s LEFT JOIN dot_routes r ON r.sub=s.id WHERE s.owner=? AND s.expires>? ORDER BY s.expires").all(user.sub,Date.now()).filter(s=>admin||s.profile===profileOf(user)):db.prepare('SELECT expires FROM subscriptions WHERE owner=? AND expires>? ORDER BY expires').all(user.sub,Date.now())).map(s=>({name:'work.ready',expires:s.expires,...(routed?{profile:s.profile,dot:s.profile==='legacy'?'原有共享授权':db.prepare('SELECT label FROM dot_profiles WHERE id=?').get(s.profile)?.label??'未知入口'}:{}),...(admin&&s.id?{id:s.id}:{})})):[];
   if(jobs){const probe=db.prepare('SELECT expires FROM worker_lab WHERE owner=? AND dest IS NOT NULL AND expires>?').get(user.sub,Date.now());if(probe)subscriptions.push({name:'worker.probe',expires:probe.expires})}
   const tasks={ready:0,running:0,done:0};
-  if(jobs)for(const row of db.prepare('SELECT status,count(*) n FROM jobs WHERE owner=? AND expires>? GROUP BY status').all(user.sub,Date.now())) tasks[row.status]=row.n;
-  const status={updated:Date.now(),online:devices.filter(d=>d.online).length,registered:devices.length,tools:tools.length,events:jobs?['work.ready','worker.probe']:[],subscriptions:subscriptions.length,tasks};
-  return {status,devices,subscriptions,tools};
+  if(jobs&&canView)for(const row of db.prepare('SELECT status,count(*) n FROM jobs WHERE owner=? AND expires>? GROUP BY status').all(user.sub,Date.now())) tasks[row.status]=row.n;
+  const status={version:gatewayVersion,updated:Date.now(),online:devices.filter(d=>d.online).length,registered:devices.length,tools:tools.length,events:jobs?['work.ready','worker.probe']:[],subscriptions:subscriptions.length,workSubscriptions:subscriptions.filter(s=>s.name==='work.ready'&&(!routed||!admin||s.profile===selected(db))).length,tasks};
+  return {status,devices,subscriptions,tools,...(routed&&admin?{activeDot:selected(db)}:{})};
 }
 export function diagnostics(server,env,user,binding){
   const data=()=>overview(env,user,server.catalog);
@@ -56,7 +58,7 @@ export function diagnostics(server,env,user,binding){
     ['gateway_status','查询实时在线数量、任务统计及订阅状态。',()=>data().status],
     ['list_available_tools','列出该网关注册的工具，不代表客户端已加载。',()=>({tools:server.catalog})],
     ['list_subscriptions','列出当前用户有效的事件订阅及到期时间，不含回调地址。',()=>({subscriptions:data().subscriptions})],
-    ['get_connection_info','查看此次调用的连接权限与会话标识可用性，不返回密钥。',extra=>({scopes:user.write?['workspace:read','workspace:write']:['workspace:read'],hasSession:!!extra._meta?.['openai/session'],binding:binding(extra)})]
+    ['get_connection_info','查看此次调用的连接权限与会话标识可用性，不返回密钥。',extra=>({scopes:user.write?['workspace:read','workspace:write']:['workspace:read'],hasSession:!!extra._meta?.['openai/session'],...(env.cfg.auth.mode==='owner'?{dot:{profile:profileOf(user),label:profileOf(user)==='legacy'?'原有共享授权':env.db.prepare('SELECT label FROM dot_profiles WHERE id=?').get(profileOf(user))?.label??'未知入口',current:activeDot(env.db,user)}}:{}),binding:binding(extra)})]
   ]){
     server.registerTool(name,{description,inputSchema:{},annotations:{readOnlyHint:true},_meta:name==='open_workspace'?{ui,'openai/outputTemplate':widget,'openai/widgetAccessible':true}:{}},async (_,extra)=>{
       const value=fn(extra);
@@ -113,6 +115,8 @@ export function dashboard(app,env,catalog){
   app.post('/admin/logout',(req,res)=>{forget(req);res.clearCookie(cookie,options).sendStatus(204)});
   const requireAdmin=(req,res,next)=>valid(req)?next():res.sendStatus(401);
   policyAdmin(app,env,requireAdmin);
+  dotAdmin(app,env,requireAdmin);
+  env.jobs?.execution?.admin({app,requireAdmin});
   env.jobs?.probe.admin(app,auth.subject,requireAdmin);
   env.jobs?.channel.admin(requireAdmin);
   app.post('/admin/logout-all',requireAdmin,(_,res)=>{forgetAll();res.clearCookie(cookie,options).sendStatus(204)});
