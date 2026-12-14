@@ -134,6 +134,21 @@ async function requireExecutionProtocol(cfg,signal){
   const r=await fetch(deviceUrl(cfg,'/health'),{redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(7000)])});
   const data=await r.json();if(!r.ok||data.features?.executionControl!==1)throw Error('execution: 当前网关未声明严格执行协商能力；请先完成网关与本机插件的版本协调。本请求没有降级为preferred，也不需要刷新Dot的MCP。');
 }
+async function nudgePending(cfg,tasks,taskId,key,signal){
+  const file=join(tasks,taskId+'.json');
+  if(!existsSync(file)||existsSync(join(tasks,taskId+'.result'))||existsSync(join(tasks,taskId+'.jsonl')))return;
+  try{
+    const t=JSON.parse(read(file));
+    if(!t?.project||t.device!==cfg.device)return;
+    const url=new URL(cfg.gateway);
+    if(!(url.protocol==='wss:'||(url.protocol==='ws:'&&url.hostname==='127.0.0.1')))return;
+    url.protocol=url.protocol==='wss:'?'https:':'http:';
+    url.pathname=`/dispatch/${cfg.device}`;url.search='';url.hash='';
+    const ec=t.executionConfig;
+    const body={taskId,project:t.project,...(typeof t.session==='string'&&/^[a-f0-9]{64}$/.test(t.session)?{sessionId:t.session}:{}),...(t.execution?{execution:t.execution}:ec?.model?{model:ec.model,modelId:ec.modelId??ec.model,...(ec.reasoningEffort!=null?{reasoningEffort:ec.reasoningEffort}:{})}:{})};
+    await fetch(url,{method:'POST',redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(10000)]):AbortSignal.timeout(10000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+cfg.token,...(key?{'X-Bridge-Key':key}:{})},body:JSON.stringify(body)});
+  }catch{}
+}
 async function switchExecution(cfg,project,spec,state,key,signal){
   const r=await fetch(deviceUrl(cfg,'/dispatch/'+cfg.device),{method:'POST',redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(20000)]),headers:{'Content-Type':'application/json',Authorization:'Bearer '+cfg.token,...(key?{'X-Bridge-Key':key}:{})},body:JSON.stringify({taskId:state.activeTaskId,project,executionControl:{rootTaskId:state.rootTaskId,revision:state.revision,spec}})});
   const data=await r.json().catch(()=>null);if(!r.ok)throw Error('execution: '+(data?.error??'配置控制结果待核实，请保留原任务与操作回执，不要重复派单。'));
@@ -385,14 +400,15 @@ async function handle(input,init,auth){
       if(signal.aborted)return;
       displays.set(sid,stop);
       if(cfg.dynamic&&typeof cfg.token!=='string')throw Error('identity');
-      if(task.resume){taskId=task.resume;}else{
+      let shouldNudge=false;
+      if(task.resume){taskId=task.resume;shouldNudge=!toolResponse||isKeepaliveTool;}else{
       const pending=store.reconcile(sid);
       if(pending){
         const info=store.pendingInfo(sid),bound=store.binding(sid);
         const midTool=native.exists(tasks,pending)&&native.outstanding(tasks,pending);
         const sameDir=!bound||bound.dir===target.dir;
         const samePrompt=sameDir&&!midTool&&!!info&&info.question===task.question.slice(0,3000)&&info.model===model&&(info.effort??null)===(effectiveEffort??null);
-        if((task.follow&&sameDir)||samePrompt){taskId=pending;}
+        if((task.follow&&sameDir)||samePrompt){taskId=pending;shouldNudge=true;}
         else{emit('同一会话上次任务仍在执行：'+pending+'。发送 /dot wait 可重新接续等待原任务结果，或发送 /dot reset 解除卡住的任务。');return}
       }
       if(!taskId){
@@ -439,6 +455,7 @@ async function handle(input,init,auth){
       if(explicit||(!sent.subscriptions&&sent.delivery!=='active'))emit(`Dot Bridge · ${lane} · ${taskId}\n\n${sent.subscriptions?'已派单，等待 Dot 领取。':'已登记，但没有有效订阅，请检查监听器。'}\n`);
       }
       }
+      if(shouldNudge&&taskId)await nudgePending(cfg,tasks,taskId,credential.key,signal);
       const base=join(tasks,taskId),limitMs=waitLimitMs(),end=Number.isFinite(limitMs)?Date.now()+limitMs:Infinity;
       const rt=runtimeOf(taskId),waitSliceStart=Date.now(),kaInterval=keepaliveToolMs();
       let lastThinkTick=Date.now();

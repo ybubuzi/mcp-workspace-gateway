@@ -631,7 +631,7 @@ function renderOverview(root){
   k1.onclick=()=>enter('dots');
   k1.append(
     (()=>{const d=make('div',null,'kpi-label');d.append(document.createTextNode('当前执行 Dot'),pill(curDot?.ready?'已就绪':curDot?'未就绪':'查看',curDot?.ready?'ok':'warn'));return d})(),
-    make('div',curDot?.label??(data.activeDot==='legacy'?'原有共享授权':'—'),'kpi-value text-sm'),
+    make('div',curDot?.label??'未选择','kpi-value text-sm'),
     make('div',workSubs.length?`work.ready · ${workSubs.length} 条有效监听`:'尚无生产监听','kpi-foot')
   );
   const k2=make('div',null,'kpi clickable');
@@ -746,8 +746,8 @@ async function renderDots(root){
   const hero=make('div',null,'grid-2');
   const activeBox=make('div',null,'banner accent');
   const aLeft=make('div');
-  aLeft.append(make('small','当前执行入口'),make('div',cur?.label??'不可用','dot-meta-val'));
-  activeBox.append(aLeft,pill(cur?.ready?'授权与监听有效':'尚未就绪',cur?.ready?'ok':'warn'));
+  aLeft.append(make('small','当前执行入口'),make('div',cur?.label??'尚未选择','dot-meta-val'));
+  activeBox.append(aLeft,pill(cur?.ready?'授权与监听有效':cur?'尚未就绪':'未启用',cur?.ready?'ok':'warn'));
   hero.append(activeBox,copyBar(r.url,'复制 MCP 地址','MCP 地址已复制'));
   top.append(hero);
 
@@ -773,13 +773,14 @@ async function renderDots(root){
   const wrap=make('div',null,'dot-list');
 
   const statusMap={revoked:['已撤销',''],unauthorized:['待授权','warn'],unsubscribed:['待订阅','warn'],ready:['已就绪','ok']};
+  if(!visible.length)wrap.append(make('div','暂无 Dot 入口，请点击右上角「新建 Dot 入口」添加。','blank'));
   for(const x of visible){
     const item=make('div',null,'dot-card'+(x.active?' active':'')+(x.revoked?' revoked':''));
     const head=make('div',null,'row');
     const titleBox=make('div');
     titleBox.append(
       make('h3',x.label),
-      make('small',x.legacy?'兼容共享入口（使用旧网关授权码）':`${x.hint} · ${x.id.slice(0,8)}`)
+      make('small',`${x.hint} · ${x.id.slice(0,8)}`)
     );
     const badges=make('div',null,'toolbar');
     if(x.active)badges.append(pill('当前执行','accent'));
@@ -807,7 +808,7 @@ async function renderDots(root){
       if(blockedReason){b.disabled=true;b.title=blockedReason}
       leftActs.append(b);
     }
-    if(!x.legacy&&!x.revoked){
+    if(!x.revoked){
       rightActs.append(btn('改名',()=>dotAction(async()=>{
         const name=prompt('修改入口名称',x.label);
         if(name!==null&&name.trim())await api('dots/'+x.id,'PATCH',{label:name});
@@ -818,12 +819,15 @@ async function renderDots(root){
             if(!confirm(`轮换“${x.label}”的独立授权码，并清空该入口旧 OAuth 凭据和监听？不影响其他入口。`))return;
             const next=await api('dots/'+x.id+'/rotate-code','POST');
             issuedDot(next,'授权码已重置，请保存新码');
-          }),'sm'),
-          btn('撤销',()=>dotAction(async()=>{
-            if(confirm(`永久撤销“${x.label}”及其授权与监听？不影响设备和其他入口。`))await api('dots/'+x.id,'DELETE');
-          }),'sm danger')
+          }),'sm')
         );
       }
+      rightActs.append(
+        btn('撤销',()=>dotAction(async()=>{
+          const tip=x.active?`永久撤销当前执行入口“${x.label}”及其授权与监听？撤销后将暂停自动投递任务，直到启用新的 Dot 入口。`:`永久撤销“${x.label}”及其授权与监听？不影响设备和其他入口。`;
+          if(confirm(tip))await api('dots/'+x.id,'DELETE');
+        }),'sm danger')
+      );
     }
     if(x.subscriptions.length){
       rightActs.append(btn('移除监听',()=>dotAction(async()=>{

@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import express from 'express';
 import { hash } from './shared.js';
 import {initPolicy,policy,until} from './policy.js';
@@ -75,7 +75,7 @@ export function ownerLogin(app, db, auth) {
     if (!scope.includes('workspace:read')) return fail('invalid_scope');
     const nonce=save('consent',{...request,challenge:q.code_challenge,scope},300);
     // A no-referrer form can send Origin: null. Keep the origin on same-site POST only.
-    res.set('Referrer-Policy','same-origin').type('html').send(`<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>项目网关授权</title><h1>连接 ChatGPT</h1><p>仅当你刚刚在 ChatGPT 发起连接时才继续。仅授权你自己的账号。</p><p>${minimal?'仅用于极简诊断，允许查询服务是否在线，无法访问设备或文件。':'允许列出设备、读取登记项目和领取任务、汇报进度与结果。'}${minimal?'':scope.includes('workspace:write')?'可提交修改，实际文件写入仍需本机审批；通用本地工具仍按各自权限与审批规则执行。':'本次不授予 workspace:write 文件写入权限；通用本地工具仍按各自权限与审批规则执行。'}</p><p>请输入原有网关授权码，或此 Dot 独立 MCP 授权码；不要输入 ChatGPT 密码。</p><form method="post" action="/authorize"><input type="hidden" name="nonce" value="${nonce}"><label>网关授权码 / 此 Dot 独立 MCP 授权码 <input type="password" name="password" autocomplete="off" required></label> <button>确认授权</button></form></html>`);
+    res.set('Referrer-Policy','same-origin').type('html').send(`<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>项目网关授权</title><h1>连接 ChatGPT</h1><p>仅当你刚刚在 ChatGPT 发起连接时才继续。仅授权你自己的账号。</p><p>${minimal?'仅用于极简诊断，允许查询服务是否在线，无法访问设备或文件。':'允许列出设备、读取登记项目和领取任务、汇报进度与结果。'}${minimal?'':scope.includes('workspace:write')?'可提交修改，实际文件写入仍需本机审批；通用本地工具仍按各自权限与审批规则执行。':'本次不授予 workspace:write 文件写入权限；通用本地工具仍按各自权限与审批规则执行。'}</p><p>请输入在管理后台新建的此 Dot 独立 MCP 授权码（mcp_…）；不要输入 ChatGPT 密码。</p><form method="post" action="/authorize"><input type="hidden" name="nonce" value="${nonce}"><label>此 Dot 独立 MCP 授权码 <input type="password" name="password" autocomplete="off" required></label> <button>确认授权</button></form></html>`);
   });
   const form=express.urlencoded({extended:false,limit:'8kb'});
   app.post('/authorize',form,(req,res)=>{
@@ -87,11 +87,10 @@ export function ownerLogin(app, db, auth) {
     if (req.headers.origin!==issuer) return deny('origin_mismatch','授权页面来源不匹配。');
     if (!q) return deny('consent_expired_or_invalid','本次授权请求已过期、已使用或无效。');
     const password=typeof req.body.password==='string'?req.body.password.trim():'';
-    const legacy=timingSafeEqual(Buffer.from(hash(password)),Buffer.from(auth.loginHash));
-    const profile=legacy?'legacy':findProfile(db,password);
-    if (!profile||!profileValid(db,profile)) return deny('invalid_password','授权码不正确或已失效。请使用原有网关授权码或此 Dot 独立 MCP 授权码，而非 ChatGPT 密码。');
+    const profile=findProfile(db,password);
+    if (!profile||!profileValid(db,profile)) return deny('invalid_password','授权码不正确或已失效。请使用此 Dot 独立 MCP 授权码（mcp_…），而非 ChatGPT 密码。');
     consume(req.body.nonce);
-    return callback(res,issuer,q,{code:save('code',{...q,profile,profileVersion:profile==='legacy'?0:profileRevision(db,profile)},90)});
+    return callback(res,issuer,q,{code:save('code',{...q,profile,profileVersion:profileRevision(db,profile)},90)});
   });
   app.post('/token',form,(req,res)=>{
     const b=req.body??{};
@@ -100,18 +99,18 @@ export function ownerLogin(app, db, auth) {
     const c=get('client',client);
     if (!c || (c.secret && c.secret!==hash(String(password)))) return res.status(401).json({error:'invalid_client'});
     const refresh=b.grant_type==='refresh_token', raw=refresh?b.refresh_token:b.code;
-    const q=get(refresh?'refresh':'code',raw),profile=q?.profile===undefined?'legacy':q.profile;
+    const q=get(refresh?'refresh':'code',raw),profile=q?.profile;
     if (!q||!profileValid(db,profile)||!profileUserValid(db,{profile,profileVersion:q.profileVersion})||q.client!==client||(b.resource&&b.resource!==(q.resource??auth.resource))||(!refresh&&(b.grant_type!=='authorization_code'||b.redirect_uri!==(q.redirect??redirect)||typeof b.code_verifier!=='string'||createHash('sha256').update(b.code_verifier).digest('base64url')!==q.challenge))) return res.status(400).json({error:'invalid_grant'});
     consume(raw);
-    const grant={client,scope:q.scope,resource:q.resource??auth.resource,profile,profileVersion:profile==='legacy'?0:q.profileVersion===undefined?1:q.profileVersion};
+    const grant={client,scope:q.scope,resource:q.resource??auth.resource,profile,profileVersion:q.profileVersion===undefined?1:q.profileVersion};
     const ttl=policy(db);
     const tokens={access_token:save('access',grant,ttl.access),token_type:'Bearer',...(ttl.access?{expires_in:ttl.access}:{}),refresh_token:save('refresh',grant,ttl.refresh),scope:q.scope};
-    if (!refresh&&grant.profile!=='legacy') db.prepare('UPDATE dot_profiles SET authorized=? WHERE id=? AND revoked IS NULL').run(Date.now(),grant.profile);
+    if (!refresh) db.prepare('UPDATE dot_profiles SET authorized=? WHERE id=? AND revoked IS NULL').run(Date.now(),grant.profile);
     res.json(tokens);
   });
   return (token,resource)=>{
-    const grant=get('access',token),profile=grant?.profile===undefined?'legacy':grant.profile;
+    const grant=get('access',token),profile=grant?.profile;
     if (!grant || !profileValid(db,profile) || !profileUserValid(db,{profile,profileVersion:grant.profileVersion}) || (grant.resource??auth.resource)!==resource) throw Error('Invalid token');
-    return {sub:auth.subject,write:grant.scope.split(' ').includes('workspace:write'),profile,profileVersion:profile==='legacy'?0:grant.profileVersion===undefined?1:grant.profileVersion};
+    return {sub:auth.subject,write:grant.scope.split(' ').includes('workspace:write'),profile,profileVersion:grant.profileVersion===undefined?1:grant.profileVersion};
   };
 }

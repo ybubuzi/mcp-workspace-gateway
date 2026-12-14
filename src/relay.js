@@ -109,7 +109,14 @@ export function relay({ db, app, cfg, online, matches, call, pluginAccess, execu
       if(old.device!==device||old.project!==project)return res.status(409).json({error:'taskId已绑定另一设备或项目'});
       const e=execution.metadata(id),requested=parsed.data.execution;
       if(requested&&(!e||e.rootTaskId!==requested.rootTaskId||e.revision!==requested.revision||e.controlToken!==requested.controlToken||JSON.stringify(e.spec)!==JSON.stringify(requested.spec)))return res.status(409).json({error:'execution dispatch重试配置冲突'});
-      return res.json({taskId:id,status:old.status,...(e?{execution:e}:{})});
+      let delivery,subscriptions;
+      if(old.status==='ready'){
+        if(dotRouting)db.prepare('INSERT INTO dot_times(task,profile,created) VALUES(?,?,?) ON CONFLICT(task) DO UPDATE SET profile=excluded.profile,delivered=NULL').run(id,selected(db),Date.now());
+        const direct=channel.notify(old);
+        delivery=direct?'active':'event';
+        subscriptions=direct?0:hooks.enqueue(owner,id);
+      }
+      return res.json({taskId:id,status:old.status,...(e?{execution:e}:{}),...(delivery?{delivery,subscriptions}:{})});
     }
     if(parsed.data.execution&&parsed.data.execution.rootTaskId!==id)return res.status(400).json({error:'初始rootTaskId必须等于taskId'});
     if (db.prepare('SELECT count(*) n FROM jobs WHERE owner=?').get(owner).n>=1000) return res.sendStatus(429);

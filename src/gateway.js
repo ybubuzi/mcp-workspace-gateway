@@ -130,7 +130,7 @@ const drop = db.prepare('DELETE FROM bindings WHERE key=?');
 setInterval(() => db.prepare('DELETE FROM bindings WHERE expires<=?').run(Date.now()), 3600000).unref();
 const login = auth.mode==='owner' ? ownerLogin(app,db,auth) : null;
 const busy = new Set();
-const sessionKey=(user,session)=>hash(JSON.stringify([auth.issuer ?? 'local',auth.resource,user.sub,session,...(login&&profileOf(user)!=='legacy'?['dot-profile',profileOf(user),user.profileVersion??1]:[])]));
+const sessionKey=(user,session)=>hash(JSON.stringify([auth.issuer ?? 'local',auth.resource,user.sub,session,...(login?['dot-profile',profileOf(user),user.profileVersion??1]:[])]));
 let inflight=0,controlInflight=0;const taskInflight=new Map();
 async function call(link,name,args,{timeout=15000}={}) {
   const control=name==='task_exchange'&&args.action==='execution_control';

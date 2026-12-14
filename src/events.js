@@ -102,7 +102,7 @@ export function events(db, keyText,{dotRouting=false,post:send=post}={}) {
     }
     method('list',z.object({}).optional(), async () => ({events:[definition,probeDefinition]}));
     const common = z.object({name:z.enum([name,probeName]),arguments:z.strictObject({}).optional(),delivery});
-    const identity = params => hash(JSON.stringify([user.sub,params.delivery.url,params.name,...(dotRouting&&params.name===name&&profileOf(user)!=='legacy'?[profileOf(user),user.profileVersion??1]:[])]));
+    const identity = params => hash(JSON.stringify([user.sub,params.delivery.url,params.name,...(dotRouting&&params.name===name?[profileOf(user),user.profileVersion??1]:[])]));
     method('unsubscribe', common, async ({params}) => { if(params.name===probeName)probe.unsubscribe(user.sub,identity(params));else remove(identity(params)); return {}; });
     method('subscribe',common.extend({ ttlMs:z.number().int().positive().nullish(), delivery:delivery.extend({secret:z.string().regex(/^whsec_[A-Za-z0-9+/]{32,86}={0,2}$/)}) }),async ({params}) => {
       const id = identity(params), sub = { id, url:params.delivery.url, secret:params.delivery.secret };
@@ -113,7 +113,7 @@ export function events(db, keyText,{dotRouting=false,post:send=post}={}) {
         if(run)return;
         if(dotRouting&&!profileUserValid(db,user))throw Error('Dot入口已撤销，请重新授权。');
         if(db.prepare('SELECT count(*) n FROM subscriptions WHERE owner=? AND id<>? AND expires>?').get(user.sub,id,Date.now()).n >= (dotRouting?32:4))throw Error('Subscription limit');
-        if(dotRouting){const count=db.prepare('SELECT count(*) n FROM subscriptions s JOIN dot_routes r ON r.sub=s.id WHERE s.owner=? AND s.id<>? AND s.expires>? AND r.profile=?').get(user.sub,id,Date.now(),profileOf(user)).n;if(count>=(profileOf(user)==='legacy'?4:1))throw Error('此Dot入口已有监听，请先取消旧的work.ready订阅。');}
+        if(dotRouting){const count=db.prepare('SELECT count(*) n FROM subscriptions s JOIN dot_routes r ON r.sub=s.id WHERE s.owner=? AND s.id<>? AND s.expires>? AND r.profile=?').get(user.sub,id,Date.now(),profileOf(user)).n;if(count>=1)throw Error('此Dot入口已有监听，请先取消旧的work.ready订阅。');}
       };
       check();if(dotRouting&&!run)validating++;
       try{
