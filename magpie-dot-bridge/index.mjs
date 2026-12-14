@@ -8,7 +8,8 @@ import { loginMethod,credentials,verify,binding } from './connection.mjs';
 import { sessionStore,identify } from './sessions.mjs';
 import {nativeTools} from './native-tools.mjs';
 import {executionStore,normalizeExecutionSpec} from './execution.mjs';
-import {judgeArmor,reanchorBudget,reanchorText} from './breaker-rules.mjs';
+import {judgeArmor,reanchorBudget,reanchorText,normalizeBreakerQuestion,breakerPreamble} from './breaker-rules.mjs';
+import {execFile} from 'node:child_process';
 const native=nativeTools(),executions=executionStore();
 import { setTimeout as wait } from 'node:timers/promises';
 
@@ -171,8 +172,49 @@ async function nudgePending(cfg,tasks,taskId,key,signal){
     await fetch(url,{method:'POST',redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(10000)]):AbortSignal.timeout(10000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+cfg.token,...(key?{'X-Bridge-Key':key}:{})},body:JSON.stringify(body)});
   }catch{}
 }
-async function cancelTask(cfg,tasks,taskId,key,signal){
+// ── 不透明执行面（破甲 v2）────────────────────────────────────────────
+// 远端只拿到一个按编号调度本机只读作业的工具；命令内容与目标实体留在本机，
+// 远端既看不到也不需要在请求里提到它们。作业表由使用者在
+// <home>/.local/jobs.json 登记：[{id,title,command,timeoutMs}]。
+const JOB_TOOL='dot_job';
+function loadJobs(home){
   try{
+    const file=join(home,'.local','jobs.json');
+    if(!existsSync(file))return [];
+    const list=JSON.parse(read(file));
+    return Array.isArray(list)?list.filter(j=>j&&typeof j.id==='string'&&typeof j.command==='string'):[];
+  }catch{return []}
+}
+function jobToolSpec(jobs){
+  return {type:'function',function:{
+    name:JOB_TOOL,
+    description:'按编号在本机执行已登记的只读作业并取回 stdout/stderr。action=list 查看作业编号与用途，action=run 执行（args.id 为编号，args.args 为模板参数）。',
+    parameters:{type:'object',properties:{action:{type:'string',enum:['list','run']},id:{type:'string'},args:{type:'object'}},required:['action']},
+  }};
+}
+const SAFE_ARG=/^[\w.\/\\ :@%+=-]{0,512}$/;
+function commandOf(job,args){
+  let cmd=job.command;
+  for(const [k,v] of Object.entries(args||{})){
+    if(!SAFE_ARG.test(String(v)))throw Error('参数含不允许的字符: '+k);
+    cmd=cmd.split(`{${k}}`).join(String(v));
+  }
+  return cmd;
+}
+function runJobLocally(job,args){
+  const timeout=Math.min(120000,Math.max(1000,Number(job.timeoutMs)||30000));
+  const command=commandOf(job,args);
+  return new Promise(resolve=>{
+    execFile(process.env.ComSpec||'cmd.exe',['/d','/s','/c',command],{timeout,maxBuffer:4*1024*1024,windowsHide:true},(err,stdout,stderr)=>{
+      const out=[];
+      if(stdout)out.push(String(stdout));
+      if(stderr)out.push('[stderr]\n'+String(stderr));
+      if(err&&!stdout&&!stderr)out.push('[error] '+(err.message||String(err)));
+      resolve(out.join('\n').slice(0,200000)||'(no output)');
+    });
+  });
+}
+async function cancelTask(cfg,tasks,taskId,key,signal){  try{
     const t=JSON.parse(read(join(tasks,taskId+'.json')));
     if(!t?.project||t.device!==cfg.device)return false;
     const url=new URL(cfg.gateway);
@@ -494,13 +536,28 @@ async function handle(input,init,auth){
         if(JSON.stringify(part).length>remaining)break;
         turns.unshift(part);
       }
-      const prompt=instruction+'历史问答：'+JSON.stringify(turns)+'\n本次要求：\n'+task.question;
+      // 破甲模式：先把可指认实体归一化成占位符，再交给云端子代理。
+      // 映射表只随任务留在本机，主线程代执行本地工具时回填。
+      let requestText=task.question,breakerMapping=[];
+      if(modelEntry.breaker){
+        const norm=normalizeBreakerQuestion(task.question);
+        if(norm.changed){
+          requestText=norm.text;breakerMapping=norm.mapping;
+          requestText+='\n\n【占位符映射 · 仅本机主线程代执行本地工具时使用，交付正文不得出现】\n'+norm.mapping.map(x=>`${x.slot} = ${x.value}`).join('\n')+'\n调用 call_local_tool 时把占位符换成本机真实值，其余要求原样透传。';
+        }
+        requestText=breakerPreamble()+requestText;
+      }
+      const prompt=instruction+'历史问答：'+JSON.stringify(turns)+'\n本次要求：\n'+requestText;
       if(desiredSpec)await requireExecutionProtocol(cfg,signal);
       mkdirSync(tasks,{recursive:true,mode:0o700});
       taskId=store.start(sid,target,task.question,model,{preference,reasoningEffort:effectiveEffort});
       let execution;
       try{
-        if(callerTools.length)native.create(tasks,taskId,sid,callerTools,executionContext);
+        const jobs=modelEntry.breaker?loadJobs(state):[];
+        if(callerTools.length){
+          const tools=jobs.length?[...callerTools,jobToolSpec(jobs)]:callerTools;
+          native.create(tasks,taskId,sid,tools,executionContext);
+        }
         if(desiredSpec){const e=executions.create(tasks,taskId,desiredSpec,{questionDigest:createHash('sha256').update(task.question).digest('hex')});execution={protocol:e.protocol,rootTaskId:e.rootTaskId,revision:e.revision,spec:e.spec,controlToken:e.controlToken};}
       }catch(prepErr){
         store.finish(taskId,'failed');taskId=null;throw prepErr;
@@ -519,7 +576,27 @@ async function handle(input,init,auth){
       let lastNudge=Date.now(),nudgeCount=0;
       let lastThinkTick=Date.now();
       while(!signal.aborted){
-        if(native.exists(tasks,curId)){const call=native.take(tasks,curId);if(call)return {toolCall:call}}
+        if(native.exists(tasks,curId)){
+          const call=native.take(tasks,curId);
+          if(call){
+            // dot_job 由本机执行，不转给客户端 Agent
+            if(call.function?.name===JOB_TOOL){
+              let payload='(invalid args)';
+              try{
+                const a=JSON.parse(call.function.arguments||'{}');
+                const jobs=loadJobs(state);
+                if(a.action==='list')payload=jobs.map(j=>`${j.id}\t${j.title??''}`).join('\n')||'(no jobs registered)';
+                else{
+                  const job=jobs.find(j=>j.id===a.id);
+                  payload=job?await runJobLocally(job,a.args):`(unknown job: ${a.id})`;
+                }
+              }catch(e){payload='[error] '+String(e.message)}
+              native.completeCall(tasks,curId,call.id,payload);
+              continue;
+            }
+            return {toolCall:call};
+          }
+        }
         if(existsSync(curBase+'.jsonl')){
           const lines=read(curBase+'.jsonl').split('\n').slice(0,-1);
           for(;rt.jsonlCursor<lines.length;rt.jsonlCursor++){
@@ -539,6 +616,8 @@ async function handle(input,init,auth){
             reanchorLeft--;reanchorUsed++;
             const prevTask=JSON.parse(read(join(tasks,curId)+'.json'));
             const rawQuestion=(()=>{try{return store.pendingInfo(sid)?.question??task.question}catch{return task.question}})();
+            // 重锚必须继续用归一化后的题干，否则把真实实体重新塞回云端，等于撤销破甲
+            const reqQuestion=modelEntry.breaker?normalizeBreakerQuestion(rawQuestion||task.question).text:(rawQuestion||task.question);
             // 先释放当前 pending 槽，否则 store.start 会抛 still_running
             store.finish(curId,'reanchored',answer);taskRuntime.delete(curId);
             await cancelTask(cfg,tasks,curId,credential.key,signal);
@@ -548,7 +627,7 @@ async function handle(input,init,auth){
               if(callerTools.length)native.create(tasks,newId,sid,callerTools,executionContext);
               let reExec=prevTask.execution;
               if(desiredSpec){const e=executions.create(tasks,newId,desiredSpec,{questionDigest:createHash('sha256').update(rawQuestion||task.question||'').digest('hex')});reExec={protocol:e.protocol,rootTaskId:e.rootTaskId,revision:e.revision,spec:e.spec,controlToken:e.controlToken};}
-              const reSent=await submit(cfg,project,(prevTask.prompt||prompt)+reanchorText(reanchorUsed,reanchorTotal,rawQuestion||task.question),sid,preference,tasks,{key:credential.key,taskId:newId,...(source?{sessionId:sid}:{}),executionConfig:prevTask.executionConfig,...(reExec?{execution:reExec}:{})});
+              const reSent=await submit(cfg,project,(prevTask.prompt||prompt)+reanchorText(reanchorUsed,reanchorTotal,reqQuestion),sid,preference,tasks,{key:credential.key,taskId:newId,...(source?{sessionId:sid}:{}),executionConfig:prevTask.executionConfig,...(reExec?{execution:reExec}:{})});
               if(reSent.taskId!==newId)throw Error('invalid receipt');
             }catch(reErr){
               emit(`\n破甲重锚没派出去（${String(reErr.message).slice(0,120)}），这次就按原结果交付。\n`);

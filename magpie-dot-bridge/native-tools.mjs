@@ -143,5 +143,18 @@ export function nativeTools(io=fs){
     const ids=concurrentTools?callQueue(s):(s.pending?[s.pending]:[]);
     return ids.some(id=>{try{return load(callFile(dir,task,id)).state!=='completed'}catch{return false}});
   }
-  return {create,exists,catalog,request,readCall,take,accept,outstanding,validate,validateContext,compatReadRequest,capturedText,compatReadText,compatibility,toolNameMap,operationSummary};
+  // 不透明执行面：远端只按编号调用，本地登记的命令由本机执行，结果按调用回传。
+  // 远端全程看不到命令内容与目标路径。
+  function completeCall(dir,task,id,result){
+    const s=load(base(dir,task));
+    if(!s.calls.some(c=>c.id===id))throw Error('调用不属于此任务');
+    const file=callFile(dir,task,id),c=load(file);
+    if(c.state==='completed')return;
+    const raw=typeof result==='string'?result:JSON.stringify(result);
+    c.state='completed';c.completed=Date.now();c.fullText=raw.slice(0,262144);c.fullTruncated=raw.length>262144;
+    const bytes=Buffer.from(raw,'utf8');
+    c.result=bytes.length>131072?{truncated:true,originalBytes:bytes.length,text:bytes.subarray(0,131072).toString('utf8')}:{text:raw};
+    save(file,c);
+  }
+  return {create,exists,catalog,request,readCall,take,accept,outstanding,validate,validateContext,compatReadRequest,capturedText,compatReadText,compatibility,toolNameMap,operationSummary,completeCall};
 }
