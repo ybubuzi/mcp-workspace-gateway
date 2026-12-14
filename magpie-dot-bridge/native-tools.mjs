@@ -77,6 +77,10 @@ export function nativeTools(io=fs){
       localTools:visible.sort((a,b)=>priority(a)-priority(b)),executionContext:s.context
     };
   }
+  // 并发工具调用：默认关闭（保持既有单飞语义）。DOT_BRIDGE_CONCURRENT_TOOLS=1 时
+  // 允许同一任务下多个调用同时排队，由 take() 依次下发、各自按 callId 取结果。
+  const concurrentTools=process.env.DOT_BRIDGE_CONCURRENT_TOOLS==='1';
+  const callQueue=s=>Array.isArray(s.pendingList)?s.pendingList:(s.pending?[s.pending]:[]);
   function request(dir,task,{requestId,name,args}){
     const file=base(dir,task),s=load(file),requestedName=name;
     if(s.toolNameMap){if(!Object.hasOwn(s.toolNameMap,name))throw Error('请使用当前目录中 local_agent__ 前缀的工具别名');name=s.toolNameMap[name]}
@@ -84,23 +88,30 @@ export function nativeTools(io=fs){
     const digest=hash(s.requestDigestVersion===2?canonical({name,args}):{name,args}),old=s.calls.find(x=>x.requestId===requestId);
     if(old){if(old.digest!==digest)throw Error('同一 requestId 不得替换操作');return readCall(dir,task,old.id)}
     if(!s.tools.some(t=>t.function.name===name))throw Error('当前 Agent 未提供该工具');
-    if(s.pending){const oldCall=load(callFile(dir,task,s.pending));if(oldCall.state!=='completed')throw Error('请先取得上一工具调用的结果，不要并发或重试写入');}
+    if(!concurrentTools&&s.pending){const oldCall=load(callFile(dir,task,s.pending));if(oldCall.state!=='completed')throw Error('请先取得上一工具调用的结果，不要并发或重试写入');}
     const id='call_'+randomUUID().replaceAll('-','');
     save(callFile(dir,task,id),{id,task,name,remoteName:requestedName,args,requestId,catalogDigest:s.catalogDigest,state:'queued',created:Date.now()});
-    s.calls.push({id,requestId,digest});s.pending=id;save(file,s);return {callId:id,state:'queued'};
+    s.calls.push({id,requestId,digest});s.pending=id;
+    if(concurrentTools){s.pendingList=[...callQueue(s),id];}
+    save(file,s);return {callId:id,state:'queued'};
   }
   function readCall(dir,task,id){
     const s=load(base(dir,task));if(!s.calls.some(x=>x.id===id))throw Error('调用不属于此任务');
     const c=load(callFile(dir,task,id));return {callId:c.id,toolName:c.remoteName??c.name,state:c.state,...(c.state==='completed'?{result:c.result,executionContext:s.context,...(c.catalogDigest!==s.catalogDigest?{catalogChanged:true,toolNameNamespace:s.toolNameMap?toolPrefix:null,localTools:presentedTools(s),clientToolNames:presentedTools(s).map(t=>t.function.name),readCompatibility:compatibility(s.tools,s.toolNameMap)}:{})}:{}),created:c.created,issued:c.issued,completed:c.completed};
   }
   function take(dir,task){
-    const s=load(base(dir,task));if(!s.pending)return null;
-    const file=callFile(dir,task,s.pending),c=load(file);if(c.state!=='queued')return null;
-    if(!s.tools.some(t=>t.function.name===c.name)){
-      c.state='completed';c.completed=Date.now();c.result={error:'tool_no_longer_exposed',text:'客户端已撤回该工具，本次没有执行。'};save(file,c);return null;
+    const s=load(base(dir,task));
+    const candidates=concurrentTools?callQueue(s):(s.pending?[s.pending]:[]);
+    for(const id of candidates){
+      const file=callFile(dir,task,id),c=load(file);
+      if(c.state!=='queued')continue;
+      if(!s.tools.some(t=>t.function.name===c.name)){
+        c.state='completed';c.completed=Date.now();c.result={error:'tool_no_longer_exposed',text:'客户端已撤回该工具，本次没有执行。'};save(file,c);continue;
+      }
+      c.state='issued';c.issued=Date.now();save(file,c);
+      return {id:c.id,type:'function',function:{name:c.name,arguments:JSON.stringify(c.args)}};
     }
-    c.state='issued';c.issued=Date.now();save(file,c);
-    return {id:c.id,type:'function',function:{name:c.name,arguments:JSON.stringify(c.args)}};
+    return null;
   }
   function accept(dir,task,session,messages,tools,context){
     const s=load(base(dir,task));if(s.session!==session)throw Error('工具结果会话不匹配');let known=false;
@@ -127,6 +138,10 @@ export function nativeTools(io=fs){
     return {text:c.fullText??c.result?.text??JSON.stringify(c.result),truncated:c.fullTruncated??!!c.result?.truncated};
   }
   function operationSummary(dir,task){const s=load(base(dir,task));return s.calls.map(x=>{const c=load(callFile(dir,task,x.id));return {callId:x.id,requestId:x.requestId,toolName:c.remoteName??c.name,state:c.state,created:c.created,completed:c.completed}})}
-  function outstanding(dir,task){const s=load(base(dir,task));return !!s.pending&&load(callFile(dir,task,s.pending)).state!=='completed'}
+  function outstanding(dir,task){
+    const s=load(base(dir,task));
+    const ids=concurrentTools?callQueue(s):(s.pending?[s.pending]:[]);
+    return ids.some(id=>{try{return load(callFile(dir,task,id)).state!=='completed'}catch{return false}});
+  }
   return {create,exists,catalog,request,readCall,take,accept,outstanding,validate,validateContext,compatReadRequest,capturedText,compatReadText,compatibility,toolNameMap,operationSummary};
 }

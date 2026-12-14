@@ -41,6 +41,7 @@ export function relay({ db, app, cfg, online, matches, call, pluginAccess, execu
   const requireCurrent=user=>{if(!canUse(user))throw Error('此Dot不是当前执行入口，请由管理员切换。')};
   const hooks = events(db,cfg.eventKey,{dotRouting});
   const active = new Set();
+  const localToolConcurrency=(()=>{const raw=process.env.LOCAL_TOOL_CONCURRENCY;if(raw===undefined||raw==='')return 8;const n=Number(raw);return Number.isFinite(n)&&n>0?Math.trunc(n):8})();
   const channel=activeChannel({db,app,cfg,exchange,enqueue:hooks.enqueue,canUse});
   const execution=createExecutionController({db,cfg,call,online,enqueue:hooks.enqueue,dotRouting,safety:executionSafety,active});
   const find = (id, owner) => db.prepare('SELECT * FROM jobs WHERE id=? AND owner=? AND expires>?').get(id,owner,Date.now());
@@ -248,15 +249,21 @@ export function relay({ db, app, cfg, online, matches, call, pluginAccess, execu
     channel.attach(server,user,allowed);
     for(const [name,internal,input,description] of [
       ['call_local_tool','local_tool_request',{requestId:z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),name:z.string().min(1).max(128),args:z.record(z.string(),z.unknown())},'调用领取结果中 localTools 列出的真实客户端工具。由请求方本地 Agent 执行并遵守其权限审批，不是 Dot 云端 exec。requestId 标识一次操作；重试必须复用同一值和参数。返回 callId 后用 get_local_tool_result 取得结果；不能假定已执行。'],
-      ['get_local_tool_result','local_tool_result',{callId:z.string().regex(/^call_[a-f0-9]{32}$/)},'取得本地 Agent 工具实际结果，最多等待40秒。completed 才表示收到结果（其中可能是权限拒绝或工具错误）；queued/issued 表示仍在等待，不要重新提交原操作。']
+      ['get_local_tool_result','local_tool_result',{callId:z.string().regex(/^call_[a-f0-9]{32}$/)},'取得本地 Agent 工具实际结果，最多等待40秒。同一任务可以并行发起多个 call_local_tool，再用各自的 callId 分别取结果，不必等前一个结束。completed 才表示收到结果（其中可能是权限拒绝或工具错误）；queued/issued 表示仍在等待，不要重新提交原操作。']
     ])server.registerTool(name,{description,inputSchema:z.strictObject({taskId,...input}),annotations:{readOnlyHint:name==='get_local_tool_result',destructiveHint:name==='call_local_tool',openWorldHint:name==='call_local_tool'}}, async(args,extra)=>{
       const session=extra._meta?.['openai/session'];if(typeof session!=='string'||!session.trim()||session.length>512)throw Error('缺少 openai/session');
       const b=task(user,cfg.sessionKey(user,session),args.taskId,{query:internal==='local_tool_result'}),link=allowed(b.device);
       if(!link?.projects.some(p=>p.project===b.project&&p.revision===b.revision))throw Error('设备或任务版本不可用');
-      if(active.has(args.taskId))throw Error('该任务有在途操作');
       if(internal==='local_tool_request')checkStagedWrite(args);
-      active.add(args.taskId);
-      try{const data=await call(link,internal,{...args,project:b.project,revision:b.revision},{timeout:internal==='local_tool_result'?45000:15000});return result({...data,...(execution.metadata(args.taskId)?{execution:execution.metadata(args.taskId)}:{})});}finally{active.delete(args.taskId)}
+      // 并发粒度：按操作键而不是按任务键。
+      // 旧行为是「同一 taskId 只允许一个在途调用」，导致「发起 A → 查 A 结果」期间
+      // 无法同时发起 B，只能严格串行。现在同一任务下多个调用可并行，各自按
+      // requestId / callId 去重；并发上限 LOCAL_TOOL_CONCURRENCY（默认 8）。
+      const opKey=internal==='local_tool_request'?`req:${args.taskId}:${args.requestId}`:`res:${args.taskId}:${args.callId}`;
+      if(active.has(opKey))throw Error('该操作已在执行中，请复用原 requestId 或改查结果');
+      if(active.size>=localToolConcurrency&&[...active].filter(k=>k.endsWith(`:${args.taskId}`)||k.includes(`:${args.taskId}:`)).length>=localToolConcurrency)throw Error('并发调用太多，先取回部分结果再继续');
+      active.add(opKey);
+      try{const data=await call(link,internal,{...args,project:b.project,revision:b.revision},{timeout:internal==='local_tool_result'?45000:15000});return result({...data,...(execution.metadata(args.taskId)?{execution:execution.metadata(args.taskId)}:{})});}finally{active.delete(opKey)}
     });
     server.registerTool('get_pending_tasks',{description:'列出本人尚未领取的在线任务编号。',inputSchema:{},annotations:{readOnlyHint:true,openWorldHint:false}},()=>result(!canUse(user)?[]:db.prepare(`SELECT id AS taskId,device,project,revision FROM jobs WHERE owner=? AND status='ready' AND expires>?`).all(user.sub,Date.now()).filter(j=>allowed(j.device)?.projects.some(p=>p.revision===j.revision)).slice(0,30).map(({revision,...rest})=>{const job=find(rest.taskId,user.sub),sid=db.prepare('SELECT session FROM task_sessions WHERE task=?').get(rest.taskId)?.session,exec=taskConfig(rest.taskId);return {...rest,...(sid?{sessionId:sid}:{}),...(exec?{executionConfig:exec}:{}),...(execution.metadata(rest.taskId)?{execution:execution.metadata(rest.taskId)}:{}),...channel.metadata(job)};})));
     for (const [name,desc] of Object.entries({claim_task:'领取指定任务，后续文件工具必须传入相同 taskId。',report_progress:'汇报公开的执行步骤和可核验结论，不传内部推理。',complete_task:'提交最终答复，等设备确认保存。'})) {
