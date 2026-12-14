@@ -38,6 +38,7 @@ export function nativeTools(io=fs){
   }
   function create(dir,task,session,tools,context){
     const valid=validateContext(tools,context);if(!valid.length)throw Error('客户端未提供可调用工具');
+    io.mkdirSync?.(dir,{recursive:true,mode:0o700});
     io.writeFileSync(base(dir,task),JSON.stringify({session,tools:valid,toolNameMap:toolNameMap(valid),requestDigestVersion:2,catalogDigest:hash(valid),context,calls:[],pending:null}),{flag:'wx',mode:0o600});return true;
   }
   const exists=(dir,task)=>io.existsSync(base(dir,task));

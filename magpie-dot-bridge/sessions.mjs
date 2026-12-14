@@ -11,7 +11,7 @@ export async function sessionStore(root){
 }
 async function open(root){
   const Database=process.versions.bun?(await import('bun:sqlite')).Database:(await import('node:sqlite')).DatabaseSync;
-  const dir=join(root,'.local'),tasks=join(dir,'tasks');mkdirSync(dir,{recursive:true,mode:0o700});
+  const dir=join(root,'.local'),tasks=join(dir,'tasks');mkdirSync(tasks,{recursive:true,mode:0o700});
   const db=new Database(join(dir,'dot-sessions.sqlite'));
   db.exec(`PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY,device TEXT,project TEXT,dir TEXT,updated INTEGER);
