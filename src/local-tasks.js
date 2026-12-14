@@ -46,6 +46,7 @@ export async function submit(cfg,project,prompt,session=randomUUID(),model='auto
     model:executionConfig.model,
     modelId:executionConfig.modelId,
     ...(executionConfig.reasoningEffort!=null?{reasoningEffort:executionConfig.reasoningEffort}:{}),
+    ...(executionConfig.breaker?{breaker:true}:{}),
     ...(executionConfig.configChanged?{
       configChanged:true,
       ...(executionConfig.previousModel?{previousModel:executionConfig.previousModel}:{}),
