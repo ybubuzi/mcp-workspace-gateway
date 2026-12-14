@@ -153,9 +153,9 @@ export function activeChannel({db,app,cfg,exchange,enqueue,canUse=()=>true}){
     app.delete('/admin/active-channel',(_,res)=>{const p=db.prepare('SELECT run FROM active_pilot WHERE owner=?').get(owner);db.prepare('UPDATE active_pilot SET expires=0 WHERE owner=?').run(owner);if(p)waiters.get(p.run)?.wake();res.sendStatus(204)});
   }
   function startPilot(j,{maxTurns=8,waitMs=60000,ttlMs=20*60000}={}){
-    const existing=db.prepare('SELECT run FROM active_pilot WHERE owner=? AND device=? AND project=? AND session=? AND expires>?').get(j.owner,j.device,j.project,j.session,Date.now());
-    if(existing)return false;
-    db.prepare('INSERT INTO active_pilot(owner,run,device,project,session,expires,maxTurns,waitMs) VALUES(?,?,?,?,?,?,?,?)').run(j.owner,randomUUID(),j.device,j.project,j.session,Date.now()+ttlMs,maxTurns,waitMs);
+    const existing=db.prepare('SELECT run,expires FROM active_pilot WHERE owner=?').get(j.owner);
+    if(existing&&existing.expires>Date.now())return false;
+    db.prepare('INSERT OR REPLACE INTO active_pilot(owner,run,device,project,session,expires,maxTurns,waitMs) VALUES(?,?,?,?,?,?,?,?)').run(j.owner,randomUUID(),j.device,j.project,j.session,Date.now()+ttlMs,maxTurns,waitMs);
     return true;
   }
   return {metadata,reserve,notify,attach,admin,busy:()=>waiters.size>0||inflight.size>0,startPilot};

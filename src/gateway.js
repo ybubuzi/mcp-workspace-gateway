@@ -238,6 +238,6 @@ if(local||login){
   app.post('/mcp-minimal',authorize,express.json({limit:'64kb'}),(req,res)=>handleMcp(req,res,minimalServer()));
   app.all('/mcp-minimal',(_,res)=>res.set('Allow','POST').sendStatus(405));
 }
-app.use((err, req, res, next) => { if (!res.headersSent) res.sendStatus(err.status ?? 500); });
+app.use((err, req, res, next) => { if (!res.headersSent) { if (!err.status || err.status >= 500) console.error('gateway error', req.method, req.path, err); res.sendStatus(err.status ?? 500); } });
 app.get('/',(_,res)=>res.type('text').send('MCP 多设备项目网关 · 在线\n\nChatGPT MCP：'+(auth.resource??'/mcp')+'\n身份验证：'+auth.mode+'\n任务事件：'+(jobs?'已启用':'未启用')+'\n设备和项目信息仅在授权后可见。'+(login?'\n管理页：'+auth.issuer+'/admin':'')));
 http.listen(cfg.port, !local && process.env.CONTAINER==='1' ? '0.0.0.0':'127.0.0.1', () => console.log(`Gateway :${cfg.port}/mcp (${auth.mode})`));

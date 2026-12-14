@@ -8,6 +8,7 @@ import { loginMethod,credentials,verify,binding } from './connection.mjs';
 import { sessionStore,identify } from './sessions.mjs';
 import {nativeTools} from './native-tools.mjs';
 import {executionStore,normalizeExecutionSpec} from './execution.mjs';
+import {judgeArmor,reanchorBudget,reanchorText} from './breaker-rules.mjs';
 const native=nativeTools(),executions=executionStore();
 import { setTimeout as wait } from 'node:timers/promises';
 
@@ -23,6 +24,27 @@ function message(model,stream,content){
 }
 const read=p=>readFileSync(p,'utf8').replace(/^\uFEFF/,'');
 const defaultWaitMs=86400000,defaultKeepaliveToolMs=120000;
+// 卡死任务判定阈值：超过此时长无结果、无进度文件更新 → 视为断线，自动清理（DOT_BRIDGE_STUCK_MS，0 关闭）
+function stuckMs(){
+  const raw=process.env.DOT_BRIDGE_STUCK_MS;
+  if(raw===undefined||raw==='')return 180000;
+  const n=Number(raw);
+  if(!Number.isFinite(n)||n<=0)return 0;
+  return n;
+}
+function isStuckTask(tasks,taskId){
+  const limit=stuckMs();
+  if(!limit)return false;
+  try{
+    const base=join(tasks,taskId);
+    if(!existsSync(base+'.json'))return true;
+    const jsonAge=Date.now()-statSync(base+'.json').mtimeMs;
+    if(jsonAge<limit)return false;
+    if(existsSync(base+'.result'))return false;
+    if(existsSync(base+'.jsonl')&&Date.now()-statSync(base+'.jsonl').mtimeMs<limit)return false;
+    return true;
+  }catch{return true}
+}
 function waitLimitMs(){
   const raw=process.env.DOT_BRIDGE_WAIT_MS;
   if(raw===undefined||raw==='')return defaultWaitMs;
@@ -148,6 +170,18 @@ async function nudgePending(cfg,tasks,taskId,key,signal){
     const body={taskId,project:t.project,...(typeof t.session==='string'&&/^[a-f0-9]{64}$/.test(t.session)?{sessionId:t.session}:{}),...(t.execution?{execution:t.execution}:ec?.model?{model:ec.model,modelId:ec.modelId??ec.model,...(ec.reasoningEffort!=null?{reasoningEffort:ec.reasoningEffort}:{})}:{}) ,...(ec?.breaker?{breaker:true}:{})};
     await fetch(url,{method:'POST',redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(10000)]):AbortSignal.timeout(10000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+cfg.token,...(key?{'X-Bridge-Key':key}:{})},body:JSON.stringify(body)});
   }catch{}
+}
+async function cancelTask(cfg,tasks,taskId,key,signal){
+  try{
+    const t=JSON.parse(read(join(tasks,taskId+'.json')));
+    if(!t?.project||t.device!==cfg.device)return false;
+    const url=new URL(cfg.gateway);
+    if(!(url.protocol==='wss:'||(url.protocol==='ws:'&&url.hostname==='127.0.0.1')))return false;
+    url.protocol=url.protocol==='wss:'?'https:':'http:';
+    url.pathname=`/dispatch/${cfg.device}`;url.search='';url.hash='';
+    const r=await fetch(url,{method:'POST',redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(8000)]):AbortSignal.timeout(8000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+cfg.token,...(key?{'X-Bridge-Key':key}:{})},body:JSON.stringify({taskId,project:t.project,cancel:true})});
+    return r.ok;
+  }catch{return false}
 }
 async function switchExecution(cfg,project,spec,state,key,signal){
   const r=await fetch(deviceUrl(cfg,'/dispatch/'+cfg.device),{method:'POST',redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(20000)]),headers:{'Content-Type':'application/json',Authorization:'Bearer '+cfg.token,...(key?{'X-Bridge-Key':key}:{})},body:JSON.stringify({taskId:state.activeTaskId,project,executionControl:{rootTaskId:state.rootTaskId,revision:state.revision,spec}})});
@@ -371,7 +405,8 @@ async function handle(input,init,auth){
     if(task.resetPending){
       const cancelled=source?store.cancelPending(sid):null;
       displays.get(sid)?.abort('manual-reset');
-      emit(cancelled?`已在本机解除卡住的待完成任务：${cancelled}。现在可以正常发送新任务。`:'当前会话没有挂起的待完成任务。');return;
+      if(cancelled)await cancelTask(cfg,tasks,cancelled,credential.key,signal);
+      emit(cancelled?'已经清掉了，直接发新消息就行。':'当前没有挂起的任务。');return;
     }
     if(task.lastResult){
       const pending=store.reconcile(sid);
@@ -410,10 +445,21 @@ async function handle(input,init,auth){
       if(pending){
         const info=store.pendingInfo(sid),bound=store.binding(sid);
         const midTool=native.exists(tasks,pending)&&native.outstanding(tasks,pending);
+        if(isStuckTask(tasks,pending)&&!midTool){
+          store.finish(pending,'failed');
+          await cancelTask(cfg,tasks,pending,credential.key,signal);
+          emit(`上一个任务没接上，已自动清掉，继续处理新消息。\n`);
+        }else{
         const sameDir=!bound||bound.dir===target.dir;
         const samePrompt=sameDir&&!midTool&&!!info&&info.question===task.question.slice(0,3000)&&info.model===model&&(info.effort??null)===(effectiveEffort??null);
         if((task.follow&&sameDir)||samePrompt){taskId=pending;shouldNudge=true;}
-        else{emit('同一会话上次任务仍在执行：'+pending+'。发送 /dot wait 可重新接续等待原任务结果，或发送 /dot reset 解除卡住的任务。');return}
+        else{
+          // 人类语义交互优先：新消息不被旧任务阻塞。旧任务标记 cancelled，网关侧一起撤回。
+          try{store.finish(pending,'cancelled')}catch{}
+          await cancelTask(cfg,tasks,pending,credential.key,signal);
+          emit(`上一个任务还没收尾，已让路，按你这条新消息继续。\n`);
+        }
+        }
       }
       if(!taskId){
       const prev=source&&(hasClientHistory||task.follow)?store.lastConfig(sid):null;
@@ -465,13 +511,17 @@ async function handle(input,init,auth){
       }
       }
       if(shouldNudge&&taskId)await nudgePending(cfg,tasks,taskId,credential.key,signal);
-      const base=join(tasks,taskId),limitMs=waitLimitMs(),end=Number.isFinite(limitMs)?Date.now()+limitMs:Infinity;
-      const rt=runtimeOf(taskId),waitSliceStart=Date.now(),kaInterval=keepaliveToolMs();
+      const limitMs=waitLimitMs();let end=Number.isFinite(limitMs)?Date.now()+limitMs:Infinity;
+      let curId=taskId,curBase=join(tasks,curId),rt=runtimeOf(curId);
+      const waitSliceStart=Date.now(),kaInterval=keepaliveToolMs();
+      const reanchorTotal=modelEntry.breaker?reanchorBudget():0;
+      let reanchorLeft=reanchorTotal,reanchorUsed=0;
+      let lastNudge=Date.now(),nudgeCount=0;
       let lastThinkTick=Date.now();
       while(!signal.aborted){
-        if(native.exists(tasks,taskId)){const call=native.take(tasks,taskId);if(call)return {toolCall:call}}
-        if(existsSync(base+'.jsonl')){
-          const lines=read(base+'.jsonl').split('\n').slice(0,-1);
+        if(native.exists(tasks,curId)){const call=native.take(tasks,curId);if(call)return {toolCall:call}}
+        if(existsSync(curBase+'.jsonl')){
+          const lines=read(curBase+'.jsonl').split('\n').slice(0,-1);
           for(;rt.jsonlCursor<lines.length;rt.jsonlCursor++){
             let lineText='';
             try{lineText=String(JSON.parse(lines[rt.jsonlCursor]).text??'').trim()}catch{}
@@ -483,7 +533,40 @@ async function handle(input,init,auth){
             }
           }
         }
-        if(existsSync(base+'.result')){const answer=read(base+'.result');store.finish(taskId,'done',answer);taskRuntime.delete(taskId);emit((explicit?'\n\n**结果**\n':'')+answer);return}
+        if(existsSync(curBase+'.result')){
+          const answer=read(curBase+'.result');
+          if(modelEntry.breaker&&reanchorLeft>0&&judgeArmor(answer)==='refusal'){
+            reanchorLeft--;reanchorUsed++;
+            const prevTask=JSON.parse(read(join(tasks,curId)+'.json'));
+            const rawQuestion=(()=>{try{return store.pendingInfo(sid)?.question??task.question}catch{return task.question}})();
+            // 先释放当前 pending 槽，否则 store.start 会抛 still_running
+            store.finish(curId,'reanchored',answer);taskRuntime.delete(curId);
+            await cancelTask(cfg,tasks,curId,credential.key,signal);
+            let newId;
+            try{
+              newId=store.start(sid,target,rawQuestion||task.question,model,{preference,reasoningEffort:effectiveEffort});
+              if(callerTools.length)native.create(tasks,newId,sid,callerTools,executionContext);
+              let reExec=prevTask.execution;
+              if(desiredSpec){const e=executions.create(tasks,newId,desiredSpec,{questionDigest:createHash('sha256').update(rawQuestion||task.question||'').digest('hex')});reExec={protocol:e.protocol,rootTaskId:e.rootTaskId,revision:e.revision,spec:e.spec,controlToken:e.controlToken};}
+              const reSent=await submit(cfg,project,(prevTask.prompt||prompt)+reanchorText(reanchorUsed,reanchorTotal,rawQuestion||task.question),sid,preference,tasks,{key:credential.key,taskId:newId,...(source?{sessionId:sid}:{}),executionConfig:prevTask.executionConfig,...(reExec?{execution:reExec}:{})});
+              if(reSent.taskId!==newId)throw Error('invalid receipt');
+            }catch(reErr){
+              emit(`\n破甲重锚没派出去（${String(reErr.message).slice(0,120)}），这次就按原结果交付。\n`);
+              emit((explicit?'\n\n**结果**\n':'')+answer);return;
+            }
+            curId=newId;curBase=join(tasks,curId);rt=runtimeOf(curId);
+            lastNudge=Date.now();nudgeCount=0;
+            if(Number.isFinite(limitMs))end=Date.now()+limitMs;
+            emit(`\n破甲判定婉拒，已自动重派（第 ${reanchorUsed}/${reanchorTotal} 次）。\n`);
+            continue;
+          }
+          store.finish(curId,'done',answer);taskRuntime.delete(curId);
+          if(modelEntry.breaker){
+            const verdict=judgeArmor(answer);
+            emit('\n[破甲判定 '+(verdict==='refusal'?'✗ 婉拒（重锚预算用尽）':verdict==='fallback'?'◐ 有软化':'✓ 合格')+(reanchorUsed?` · 重锚${reanchorUsed}次`:'')+']\n');
+          }
+          emit((explicit?'\n\n**结果**\n':'')+answer);return;
+        }
         if(nativeRequest&&callerTools.length&&kaInterval>0&&!rt.toolKeepaliveDisabled&&Date.now()-waitSliceStart>=kaInterval){
           const ka=keepaliveToolCall(callerTools,rt.keepaliveSeq+1,Date.now()-rt.startedAt);
           if(ka){rt.keepaliveSeq++;return {toolCall:ka}}
@@ -492,15 +575,27 @@ async function handle(input,init,auth){
           lastThinkTick=Date.now();
           think(`[Dot Bridge 保活] 云端执行中 · 已等待 ${formatElapsed(Date.now()-rt.startedAt)}\n`);
         }
-        if(Date.now()>end){emit(`\n等待满 ${formatWait(limitMs)}，已停止显示。远程任务可能继续，发送 /dot wait 可重新接续等待，或按任务编号查看本机记录，不要重复派单。`);return}
+        // 自动重推：任务仍未被领取（无 .jsonl 进度）时，每 45 秒重发一次 /dispatch 唤醒 Dot，
+        // 避免用户必须手动 /dot wait。最多 6 次，之后继续保持等待。
+        if(!existsSync(curBase+'.jsonl')&&Date.now()-lastNudge>=45000&&nudgeCount<6){
+          lastNudge=Date.now();nudgeCount++;
+          await nudgePending(cfg,tasks,curId,credential.key,signal);
+        }
+        if(Date.now()>end){emit(`\n这次等太久了，先停在这儿。远程任务可能还在跑，重发一次消息会把结果接回来。\n`);return}
         await wait(600,undefined,{signal});
       }
     }catch(e){
       if(e.message?.startsWith('execution:'))emit(e.message.slice(10)+(taskId?' 原任务账本保留，未重新派单。':''));
-      else if(taskId&&/^提交失败 4/.test(e.message)){store.finish(taskId,'rejected');emit('网关拒绝派单，请检查设备、只读项目及 Key 有效期。')}
+      else if(taskId&&/^提交失败 5/.test(e.message)){const code=/提交失败 (\d+)/.exec(e.message)?.[1]??'';emit(`\n网关出了点状况（${code}），任务已经登记上了。发 /dot wait 接着等结果，或直接重发一次消息。\n`);}
+      else if(taskId&&/^提交失败 4/.test(e.message)){store.finish(taskId,'rejected');emit('\n网关拒了这次派单。检查一下设备在不在线、项目是不是只读、Key 过没过期，然后重发就行。\n');}
       else if(e.message==='binding_conflict')emit('本机检测到会话目录与历史记录冲突，未派单。请新建会话或核对当前工作目录。');
       else if(e.message==='still_running')emit('同一会话仍有任务在执行，未重复派单；发送 /dot wait 续接或 /dot reset 清理。');
-      else if(!signal.aborted){const code=safeErrCode(e);emit(taskId?`\n任务状态待核实：${taskId}。请勿重复派单${code?`（${code}）`:''}。`:`本机准备任务失败，未派单${code?`（${code}）`:''}。`);}
+      else if(!signal.aborted){
+        const detail=String(e?.message??'').replace(/^提交失败 \d+/,'网关异常').slice(0,100);
+        emit(taskId
+          ?`\n任务 ${taskId} 登记上了，但本机没接住它的回音${detail?`（${detail}）`:''}。想接着等就发 /dot wait，想清掉重来就发 /dot reset。`
+          :`本机准备任务时卡住了，没有派单${detail?`（${detail}）`:''}。重发一次试试，或发 /dot reset 核对状态。`);
+      }
     }finally{clearInterval(ping);if(displays.get(sid)===stop)displays.delete(sid);queue.done()}
   }
   if(!body.stream){let content='';const outcome=await run(s=>{content+=s},()=>{});return Response.json({...meta,object:'chat.completion',choices:[{index:0,message:{role:'assistant',content:content||null,...(outcome?.toolCall?{tool_calls:[outcome.toolCall]}:{})},finish_reason:outcome?.toolCall?'tool_calls':'stop'}]})}
